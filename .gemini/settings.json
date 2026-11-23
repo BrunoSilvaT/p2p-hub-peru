@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "binance-p2p": {
+      "command": "python",
+      "args": ["backend/mcp_p2p.py"],
+      "env": {}
+    }
+  }
+}
