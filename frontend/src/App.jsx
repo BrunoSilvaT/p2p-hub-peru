@@ -21,25 +21,46 @@ const EMPTY_SUMMARY = {
 const PROTECTED_AD_STORAGE_KEY = 'p2p-hub-protected-ad';
 const RADAR_FILTERS_STORAGE_KEY = 'p2p-hub-radar-filters';
 const DEFAULT_RADAR_FILTERS = { min_yape: 100, min_bancos: 1000 };
+const PROTECTED_ASSETS = ['USDT', 'USDC'];
+const PROTECTED_TYPES = ['COMPRA', 'VENTA'];
 
 function readProtectedAd() {
+  const emptyAds = {
+    USDT: { COMPRA: null, VENTA: null },
+    USDC: { COMPRA: null, VENTA: null },
+  };
   try {
     const saved = window.localStorage.getItem(PROTECTED_AD_STORAGE_KEY);
-    if (!saved) return { COMPRA: null, VENTA: null };
+    if (!saved) return emptyAds;
     const parsed = JSON.parse(saved);
     const normalizePrice = value => {
       const number = Number(value);
       return Number.isFinite(number) && number > 0 ? number : null;
     };
     if (parsed.tipo === 'COMPRA' || parsed.tipo === 'VENTA') {
-      return { COMPRA: null, VENTA: null, [parsed.tipo]: normalizePrice(parsed.precio) };
+      return {
+        ...emptyAds,
+        USDT: { ...emptyAds.USDT, [parsed.tipo]: normalizePrice(parsed.precio) },
+      };
+    }
+    if (parsed.USDT || parsed.USDC) {
+      return Object.fromEntries(PROTECTED_ASSETS.map(asset => [
+        asset,
+        Object.fromEntries(PROTECTED_TYPES.map(tipo => [
+          tipo,
+          normalizePrice(parsed[asset]?.[tipo]),
+        ])),
+      ]));
     }
     return {
-      COMPRA: normalizePrice(parsed.COMPRA),
-      VENTA: normalizePrice(parsed.VENTA),
+      ...emptyAds,
+      USDT: {
+        COMPRA: normalizePrice(parsed.COMPRA),
+        VENTA: normalizePrice(parsed.VENTA),
+      },
     };
   } catch {
-    return { COMPRA: null, VENTA: null };
+    return emptyAds;
   }
 }
 
@@ -96,16 +117,22 @@ const DashboardP2P = () => {
   const [savingBalance, setSavingBalance] = useState(false);
   const [copyMessage, setCopyMessage] = useState('');
   const [protectedAds, setProtectedAds] = useState(readProtectedAd);
-  const [protectedAdDrafts, setProtectedAdDrafts] = useState({ COMPRA: '', VENTA: '' });
+  const [protectedAdDrafts, setProtectedAdDrafts] = useState({
+    USDT: { COMPRA: '', VENTA: '' },
+    USDC: { COMPRA: '', VENTA: '' },
+  });
   const [radarFilters, setRadarFilters] = useState(() => {
     const saved = readRadarFilters();
     return { min_yape: String(saved.min_yape), min_bancos: String(saved.min_bancos) };
   });
   const audioContextRef = useRef(null);
   const soundEnabledRef = useRef(false);
-  const previousSignalRef = useRef(null);
+  const previousSignalRef = useRef(false);
   const protectedAdsRef = useRef(protectedAds);
-  const previousProtectionAlertRef = useRef({ COMPRA: false, VENTA: false });
+  const previousProtectionAlertRef = useRef({
+    USDT: { COMPRA: false, VENTA: false },
+    USDC: { COMPRA: false, VENTA: false },
+  });
   const radarFiltersRef = useRef(readRadarFilters());
 
   const tocarTimbreAlerta = async () => {
@@ -143,6 +170,17 @@ const DashboardP2P = () => {
   const notifySignal = signal => {
     if (!soundEnabledRef.current || !('Notification' in window) || Notification.permission !== 'granted') return;
 
+    if (signal.signal === 'COMPRAR') {
+      try {
+        new Notification(`Radar P2P: COMPRAR ${signal.signal_asset}`, {
+          body: `${signal.signal_mode} · Spread neto ${Number(signal.spread_neto_pct).toFixed(3)}% · Compra ${signal.buy_bank} a S/ ${price(signal.buy_price)} · venta ${signal.sell_bank} a S/ ${price(signal.sell_price)}`,
+        });
+      } catch {
+        setAudioMessage('No se pudo mostrar la notificación de escritorio.');
+      }
+      return;
+    }
+
     if (signal.senal === 'OPERAR MAKER') {
       try {
         new Notification('Radar P2P: OPERAR MAKER', {
@@ -170,7 +208,7 @@ const DashboardP2P = () => {
   const notifyProtectedAd = (ad, marketPrice, message) => {
     if (!('Notification' in window) || Notification.permission !== 'granted') return;
     try {
-      new Notification('Radar P2P: ¡AJUSTAR ANUNCIO!', {
+      new Notification(`Radar P2P ${ad.asset}: ¡AJUSTAR ANUNCIO!`, {
         body: `${message} · Tu precio: S/ ${price(ad.precio)} · Mercado: S/ ${price(marketPrice)}`,
       });
     } catch {
@@ -263,32 +301,31 @@ const DashboardP2P = () => {
           signal: controller.signal,
         });
         if (active) {
-          ['COMPRA', 'VENTA'].forEach(tipo => {
-            const fixedPrice = protectedAdsRef.current[tipo];
-            const marketPrice = Number(tipo === 'COMPRA' ? result.compra_precio : result.venta_precio);
-            const hasMarketPrice = Number.isFinite(marketPrice);
-            const isDanger = fixedPrice !== null && hasMarketPrice
-              && (tipo === 'COMPRA'
-                ? marketPrice < fixedPrice - 0.005
-                : marketPrice > fixedPrice + 0.005);
-            if (isDanger && !previousProtectionAlertRef.current[tipo]) {
-              const message = tipo === 'COMPRA' ? 'Mercado bajó' : 'Mercado subió';
-              if (soundEnabledRef.current) tocarTimbreAlerta();
-              notifyProtectedAd({ tipo, precio: fixedPrice }, marketPrice, message);
-            }
-            previousProtectionAlertRef.current[tipo] = Boolean(isDanger);
+          PROTECTED_ASSETS.forEach(asset => {
+            const store = result.passive_stores?.[asset.toLowerCase()];
+            PROTECTED_TYPES.forEach(tipo => {
+              const fixedPrice = protectedAdsRef.current[asset][tipo];
+              const marketPrice = Number(tipo === 'COMPRA' ? store?.buy_price : store?.sell_price);
+              const hasMarketPrice = store?.available && Number.isFinite(marketPrice);
+              const isDanger = fixedPrice !== null && hasMarketPrice
+                && (tipo === 'COMPRA'
+                  ? marketPrice < fixedPrice - 0.005
+                  : marketPrice > fixedPrice + 0.005);
+              if (isDanger && !previousProtectionAlertRef.current[asset][tipo]) {
+                const message = tipo === 'COMPRA' ? 'Mercado bajó' : 'Mercado subió';
+                if (soundEnabledRef.current) tocarTimbreAlerta();
+                notifyProtectedAd({ asset, tipo, precio: fixedPrice }, marketPrice, message);
+              }
+              previousProtectionAlertRef.current[asset][tipo] = Boolean(isDanger);
+            });
           });
 
-          const previousSignal = previousSignalRef.current;
-          const previousWasWaiting = previousSignal === 'ESPERAR' || previousSignal === 'ESPERAR (SPREAD BAJO)';
-          const nextIsAction = result.senal === 'OPERAR MAKER'
-            || result.senal === 'COMPRAR AHORA'
-            || result.senal === 'VENDER LOTE';
-          if (previousWasWaiting && nextIsAction && soundEnabledRef.current) {
+          const hasProfitablePassiveStore = Boolean(result.passive_stores?.best_alert?.exceeds_threshold);
+          if (hasProfitablePassiveStore && !previousSignalRef.current && soundEnabledRef.current) {
             tocarTimbreAlerta();
             notifySignal(result);
           }
-          previousSignalRef.current = result.senal;
+          previousSignalRef.current = hasProfitablePassiveStore;
           setRadar(result);
           setRadarError('');
         }
@@ -298,7 +335,7 @@ const DashboardP2P = () => {
     };
 
     refreshRadar();
-    const timer = window.setInterval(refreshRadar, 15000);
+    const timer = window.setInterval(refreshRadar, 30000);
     return () => {
       active = false;
       controller?.abort();
@@ -311,7 +348,7 @@ const DashboardP2P = () => {
     requestJson(`${API_URL}/anuncios-protegidos`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(protectedAds),
+      body: JSON.stringify(protectedAds.USDT),
     }).catch(error => {
       if (active) setPageError(error.message);
     });
@@ -381,57 +418,149 @@ const DashboardP2P = () => {
     window.setTimeout(() => setCopyMessage(''), 2000);
   };
 
-  const toggleProtectedAd = tipo => {
-    const currentPrice = protectedAdsRef.current[tipo];
+  const toggleProtectedAd = (asset, tipo) => {
+    const currentPrice = protectedAdsRef.current[asset][tipo];
     let nextAds;
     if (currentPrice !== null) {
-      nextAds = { ...protectedAdsRef.current, [tipo]: null };
+      nextAds = {
+        ...protectedAdsRef.current,
+        [asset]: { ...protectedAdsRef.current[asset], [tipo]: null },
+      };
     } else {
-      const parsedPrice = Number(protectedAdDrafts[tipo]);
+      const parsedPrice = Number(protectedAdDrafts[asset][tipo]);
       if (!Number.isFinite(parsedPrice) || parsedPrice <= 0) {
-        setPageError(`Ingresa un precio publicado válido para proteger el anuncio de ${tipo.toLowerCase()}.`);
+        setPageError(`Ingresa un precio válido para proteger el anuncio ${tipo.toLowerCase()} de ${asset}.`);
         return;
       }
-      nextAds = { ...protectedAdsRef.current, [tipo]: parsedPrice };
+      nextAds = {
+        ...protectedAdsRef.current,
+        [asset]: { ...protectedAdsRef.current[asset], [tipo]: parsedPrice },
+      };
     }
     try {
       window.localStorage.setItem(PROTECTED_AD_STORAGE_KEY, JSON.stringify(nextAds));
       protectedAdsRef.current = nextAds;
       setProtectedAds(nextAds);
-      previousProtectionAlertRef.current[tipo] = false;
+      previousProtectionAlertRef.current[asset][tipo] = false;
       setPageError('');
     } catch {
       setPageError('No se pudo guardar el anuncio protegido en el almacenamiento local.');
     }
   };
 
-  const protectionStatus = Object.fromEntries(['COMPRA', 'VENTA'].map(tipo => {
-    const marketPrice = radar
-      ? Number(tipo === 'COMPRA' ? radar.compra_precio : radar.venta_precio)
-      : NaN;
-    const fixedPrice = protectedAds[tipo];
-    const hasMarketPrice = Number.isFinite(marketPrice);
-    const isDanger = fixedPrice !== null && hasMarketPrice
-      && (tipo === 'COMPRA'
-        ? marketPrice < fixedPrice - 0.005
-        : marketPrice > fixedPrice + 0.005);
-    return [tipo, { hasMarketPrice, isDanger }];
+  const protectionStatus = Object.fromEntries(PROTECTED_ASSETS.map(asset => {
+    const store = radar?.passive_stores?.[asset.toLowerCase()];
+    const statuses = Object.fromEntries(PROTECTED_TYPES.map(tipo => {
+      const marketPrice = Number(tipo === 'COMPRA' ? store?.buy_price : store?.sell_price);
+      const fixedPrice = protectedAds[asset][tipo];
+      const hasMarketPrice = Boolean(store?.available) && Number.isFinite(marketPrice);
+      const isDanger = fixedPrice !== null && hasMarketPrice
+        && (tipo === 'COMPRA'
+          ? marketPrice < fixedPrice - 0.005
+          : marketPrice > fixedPrice + 0.005);
+      return [tipo, { hasMarketPrice, isDanger }];
+    }));
+    return [asset, statuses];
   }));
 
-  const isPositiveSignal = radar?.senal === 'OPERAR MAKER'
-    || radar?.senal === 'COMPRAR AHORA'
-    || radar?.senal === 'VENDER LOTE';
+  const isPositiveSignal = radar?.signal === 'COMPRAR';
   const isWaiting = !radar || !isPositiveSignal;
-  const signalLabel = radar?.senal === 'OPERAR MAKER'
-    ? 'OPERAR MAKER'
-    : radar?.senal === 'COMPRAR AHORA'
-      ? 'COMPRAR'
-    : radar?.senal === 'VENDER LOTE'
-      ? 'VENDER'
-      : 'ESPERAR';
   const signalClass = isWaiting
     ? 'border-amber-500 bg-amber-500/10 text-amber-300'
     : 'border-green-500 bg-green-500/10 text-green-300';
+  const passiveStores = radar?.passive_stores || {};
+  const bestAlert = passiveStores.best_alert;
+  const passiveStoreCards = [
+    { key: 'usdt', label: 'TIENDA PASIVA USDT' },
+    { key: 'usdc', label: 'TIENDA PASIVA USDC' },
+    {
+      key: 'third',
+      label: `TIENDA PASIVA ${passiveStores.third?.asset || 'FDUSD / DAI'}`,
+    },
+  ];
+  const bestAlertCard = (
+    <article className={`flex min-h-36 min-w-0 flex-col justify-center rounded-xl border p-4 ${bestAlert?.exceeds_threshold ? 'border-green-700/70 bg-green-950/30' : 'border-amber-800/70 bg-slate-950/70'}`} aria-live="polite">
+      <p className="text-xs font-bold uppercase tracking-wider text-amber-300">Alerta de los 3</p>
+      {bestAlert ? (
+        <>
+          <p className="mt-3 text-2xl font-black text-white">{bestAlert.asset}</p>
+          <p className="mt-1 text-sm text-slate-300">
+            Mejor margen: <strong className={bestAlert.exceeds_threshold ? 'text-green-300' : 'text-amber-300'}>
+              {Number(bestAlert.spread_net).toFixed(3)}%
+            </strong>
+          </p>
+          <p className="mt-2 text-xs text-slate-400">
+            {bestAlert.exceeds_threshold ? '¡Oportunidad sobre +0.15% neto!' : 'Alerta sonora al superar +0.15% neto.'}
+          </p>
+        </>
+      ) : (
+        <p className="mt-3 text-xs text-slate-400">Esperando precios suficientes en las tiendas.</p>
+      )}
+    </article>
+  );
+  const protectedAdsCard = (
+    <article className="min-w-0 rounded-xl border border-amber-800/70 bg-slate-950/70 p-3">
+      <p className="mb-3 text-xs font-bold uppercase tracking-wider text-amber-300">ANUNCIO ACTIVO PROTEGIDO</p>
+      <div className="grid grid-cols-1 gap-3">
+        {PROTECTED_ASSETS.map(asset => (
+          <div key={asset} className="rounded-lg border border-slate-800 bg-slate-900/70 p-2">
+            <p className="mb-2 text-xs font-extrabold tracking-wide text-amber-200">{asset}</p>
+            <div className="flex flex-col gap-2">
+              {PROTECTED_TYPES.map(tipo => {
+                const fixedPrice = protectedAds[asset][tipo];
+                const status = protectionStatus[asset][tipo];
+                return (
+                  <div key={tipo}>
+                    <div className="flex items-center justify-between gap-1.5">
+                      <label htmlFor={`protected-ad-${asset}-${tipo}`} className="text-xs font-bold text-slate-300">{tipo}:</label>
+                      <input
+                        id={`protected-ad-${asset}-${tipo}`}
+                        type="number"
+                        min="0.001"
+                        step="0.001"
+                        placeholder={tipo === 'COMPRA' ? '3.484' : '3.519'}
+                        value={fixedPrice ?? protectedAdDrafts[asset][tipo]}
+                        onChange={event => setProtectedAdDrafts(current => ({
+                          ...current,
+                          [asset]: { ...current[asset], [tipo]: event.target.value },
+                        }))}
+                        disabled={fixedPrice !== null}
+                        aria-label={`Precio protegido de ${tipo.toLowerCase()} ${asset}`}
+                        style={{ width: '90px' }}
+                        className="rounded border border-slate-700 bg-slate-950 px-1.5 py-1 text-xs text-slate-200 placeholder:text-slate-600 disabled:opacity-70"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => toggleProtectedAd(asset, tipo)}
+                        className={`shrink-0 rounded px-2 py-1 text-xs font-bold ${fixedPrice !== null ? 'bg-red-950 text-red-300 hover:bg-red-900' : 'bg-slate-700 text-slate-200 hover:bg-slate-600'}`}
+                      >
+                        {fixedPrice !== null ? 'Quitar' : 'Fijar'}
+                      </button>
+                    </div>
+                    {fixedPrice !== null && status.isDanger && (
+                      <p className="mt-1 text-xs font-bold text-red-300" role="alert">
+                        ¡AJUSTAR ANUNCIO! Mercado {tipo === 'COMPRA' ? 'bajó' : 'subió'}
+                      </p>
+                    )}
+                    {fixedPrice !== null && status.hasMarketPrice && !status.isDanger && (
+                      <p className="mt-1 text-xs font-semibold text-green-300" aria-live="polite">
+                        Anuncio protegido (OK)
+                      </p>
+                    )}
+                    {fixedPrice !== null && !status.hasMarketPrice && (
+                      <p className="mt-1 text-xs text-slate-400" aria-live="polite">
+                        Esperando libro {asset}...
+                      </p>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        ))}
+      </div>
+    </article>
+  );
 
   return (
     <main className="min-h-screen bg-slate-950 px-4 py-5 text-slate-100 sm:px-6">
@@ -515,139 +644,104 @@ const DashboardP2P = () => {
 
           {radarError && <p className="mb-4 rounded-lg bg-red-950/60 p-3 text-sm text-red-200" role="alert">{radarError}</p>}
 
-          {radar && (
-            <div style={{ overflowX: 'auto' }}>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr 1.25fr 1.25fr', gap: '12px' }}>
-              <article
-                style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: '6px' }}
-                className={`min-h-36 min-w-0 rounded-xl border p-3 text-center ${signalClass}`}
-                aria-live="polite"
-              >
-                <span className={`h-5 w-5 rounded-full ${isWaiting ? 'bg-amber-400 shadow-[0_0_20px_5px_rgba(251,191,36,0.45)]' : 'bg-green-400 shadow-[0_0_20px_5px_rgba(74,222,128,0.45)]'}`} />
-                <p className="text-xs font-bold uppercase tracking-widest opacity-80">SEÑAL AUTOMÁTICA</p>
-                <p className="text-2xl font-black sm:text-3xl">
-                  {radar.senal === 'ESPERAR (SPREAD BAJO)' ? 'ESPERAR' : signalLabel}
-                </p>
-                <p className="text-xs opacity-80">{radar.senal}</p>
-                <p className="text-xs opacity-75">Spread neto: {Number(radar.spread_neto_pct).toFixed(3)}%</p>
-              </article>
+          <div className="space-y-4">
+                <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+                  <article
+                    className={`flex min-h-36 min-w-0 flex-col items-center justify-center gap-2 rounded-xl border p-3 text-center ${signalClass}`}
+                    aria-live="polite"
+                  >
+                    <span className={`h-5 w-5 rounded-full ${isWaiting ? 'bg-amber-400 shadow-[0_0_20px_5px_rgba(251,191,36,0.45)]' : 'bg-green-400 shadow-[0_0_20px_5px_rgba(74,222,128,0.45)]'}`} />
+                    <p className="text-xs font-bold uppercase tracking-widest opacity-80">SEÑAL AUTOMÁTICA GLOBAL</p>
+                    <p className="text-2xl font-black sm:text-3xl">
+                      {!radar ? 'Cargando...' : isPositiveSignal ? `COMPRAR ${radar.signal_asset}` : 'ESPERAR'}
+                    </p>
+                    <p className="text-xs opacity-80">Vigila USDT · USDC · 3ra moneda</p>
+                    <p className="text-xs opacity-75">
+                      Modo {radar?.signal_mode || '—'} · Spread neto: {radar ? `${Number(radar.spread_neto_pct).toFixed(3)}%` : '—'}
+                    </p>
+                  </article>
 
-              <article className="flex min-h-36 min-w-0 flex-col justify-between rounded-xl border border-sky-800/70 bg-slate-950/70 p-4">
-                <div>
-                  <p className="text-xs font-bold uppercase tracking-wider text-sky-300">Dónde y a cuánto COMPRAR</p>
-                  <p className="mt-3 text-lg font-bold">{radar.compra_banco}</p>
-                  <p className="font-mono text-3xl font-extrabold text-white">S/ {price(radar.compra_precio)}</p>
-                </div>
-                <button onClick={() => copyPrice(radar.compra_precio)} className="mt-3 self-start rounded-lg bg-sky-700 px-3 py-1.5 text-xs font-bold hover:bg-sky-600">
-                  Copiar
-                </button>
-              </article>
+                  <article className="flex min-h-36 min-w-0 flex-col justify-between rounded-xl border border-sky-800/70 bg-slate-950/70 p-4">
+                    <div>
+                      <p className="text-xs font-bold uppercase tracking-wider text-sky-300">DÓNDE Y A CUÁNTO COMPRAR</p>
+                      <p className="mt-3 text-lg font-bold">{radar?.buy_bank || 'Cargando...'}</p>
+                      <p className="font-mono text-3xl font-extrabold text-white">S/ {radar ? price(radar.buy_price) : '—'}</p>
+                    </div>
+                    <button disabled={!radar} onClick={() => copyPrice(radar.buy_price)} className="mt-3 self-start rounded-lg bg-sky-700 px-3 py-1.5 text-xs font-bold hover:bg-sky-600 disabled:opacity-50">
+                      Copiar
+                    </button>
+                  </article>
 
-              <article className="flex min-h-36 min-w-0 flex-col justify-between rounded-xl border border-violet-800/70 bg-slate-950/70 p-4">
-                <div>
-                  <p className="text-xs font-bold uppercase tracking-wider text-violet-300">Dónde y a cuánto VENDER</p>
-                  <p className="mt-3 text-lg font-bold">{radar.venta_banco}</p>
-                  <p className="font-mono text-3xl font-extrabold text-white">S/ {price(radar.venta_precio)}</p>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', gap: '12px', marginTop: '6px' }} className="text-xs">
-                    <span className="text-slate-400">
-                      Neto S/ 2,500<br />
-                      <strong className="text-green-300">S/ {money(radar.ganancia_2500)}</strong>
-                    </span>
-                    <span className="text-slate-400">
-                      Neto S/ 5,000<br />
-                      <strong className="text-green-300">S/ {money(radar.ganancia_5000)}</strong>
-                    </span>
-                  </div>
-                </div>
-                <button onClick={() => copyPrice(radar.venta_precio)} className="mt-3 self-start rounded-lg bg-violet-700 px-3 py-1.5 text-xs font-bold hover:bg-violet-600">
-                  Copiar
-                </button>
-              </article>
-              <article className="flex min-h-36 min-w-0 flex-col justify-between rounded-xl border border-emerald-800/70 bg-slate-950/70 p-3">
-                <div>
-                  <p className="text-[10px] font-bold uppercase tracking-wider text-emerald-300">Oportunidad / Tienda Pasiva</p>
-                  <p className="mt-2 text-2xl font-black text-white">{radar.activo_optimo}</p>
-                  <p className="text-xs text-slate-400">Spread neto: <strong className="text-emerald-300">{Number(radar.mejor_par_spread_pct).toFixed(3)}%</strong></p>
-                  <div className="mt-3 space-y-2 text-[11px] leading-tight">
-                    <div className="flex items-center justify-between gap-1">
-                      <span className="text-slate-300">Compra Pasiva (Pos. 6): S/ {price(radar.tienda_pasiva_compra)}</span>
-                      <button onClick={() => copyPrice(radar.tienda_pasiva_compra)} className="shrink-0 rounded bg-emerald-900 px-2 py-1 text-[10px] font-bold text-emerald-200 hover:bg-emerald-800">
-                        Copiar
-                      </button>
+                  <article className="flex min-h-36 min-w-0 flex-col justify-between rounded-xl border border-violet-800/70 bg-slate-950/70 p-4">
+                    <div>
+                      <p className="text-xs font-bold uppercase tracking-wider text-violet-300">DÓNDE Y A CUÁNTO VENDER</p>
+                      <p className="mt-3 text-lg font-bold">{radar?.sell_bank || 'Cargando...'}</p>
+                      <p className="font-mono text-3xl font-extrabold text-white">S/ {radar ? price(radar.sell_price) : '—'}</p>
                     </div>
-                    <div className="flex items-center justify-between gap-1">
-                      <span className="text-slate-300">Venta Rápida Yape: S/ {price(radar.tienda_pasiva_venta_yape)}</span>
-                      <button onClick={() => copyPrice(radar.tienda_pasiva_venta_yape)} className="shrink-0 rounded bg-emerald-900 px-2 py-1 text-[10px] font-bold text-emerald-200 hover:bg-emerald-800">
-                        Copiar
-                      </button>
-                    </div>
-                  </div>
+                    <button disabled={!radar} onClick={() => copyPrice(radar.sell_price)} className="mt-3 self-start rounded-lg bg-violet-700 px-3 py-1.5 text-xs font-bold hover:bg-violet-600 disabled:opacity-50">
+                      Copiar
+                    </button>
+                  </article>
+                  {bestAlertCard}
                 </div>
-                <p className="mt-3 text-xs font-bold text-green-300">
-                  Vuelta S/ 2,500: +S/ {money(radar.ganancia_pasiva_2500)}
-                </p>
-              </article>
-              <article className="min-w-0 rounded-xl border border-amber-800/70 bg-slate-950/70 p-3">
-                <p className="mb-3 text-[10px] font-bold uppercase tracking-wider text-amber-300">Anuncio Activo Protegido</p>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                  {['COMPRA', 'VENTA'].map(tipo => {
-                    const fixedPrice = protectedAds[tipo];
-                    const status = protectionStatus[tipo];
+
+                <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+                  {passiveStoreCards.map(({ key, label }) => {
+                    const store = passiveStores[key];
                     return (
-                      <div key={tipo}>
-                        <div className="flex items-center justify-between gap-1.5">
-                          <label htmlFor={`protected-ad-${tipo}`} className="text-[10px] font-bold text-slate-300">{tipo}:</label>
-                          <input
-                            id={`protected-ad-${tipo}`}
-                            type="number"
-                            min="0.001"
-                            step="0.001"
-                            placeholder={tipo === 'COMPRA' ? '3.484' : '3.519'}
-                            value={fixedPrice ?? protectedAdDrafts[tipo]}
-                            onChange={event => setProtectedAdDrafts(current => ({
-                              ...current,
-                              [tipo]: event.target.value,
-                            }))}
-                            disabled={fixedPrice !== null}
-                            aria-label={`Precio publicado de ${tipo.toLowerCase()}`}
-                            style={{ width: '72px' }}
-                            className="rounded border border-slate-700 bg-slate-900 px-1 py-1 text-[10px] text-slate-200 placeholder:text-slate-600 disabled:opacity-70"
-                          />
-                          <button
-                            type="button"
-                            onClick={() => toggleProtectedAd(tipo)}
-                            className={`shrink-0 rounded px-2 py-1 text-[10px] font-bold ${fixedPrice !== null ? 'bg-red-950 text-red-300 hover:bg-red-900' : 'bg-slate-700 text-slate-200 hover:bg-slate-600'}`}
-                          >
-                            {fixedPrice !== null ? 'Quitar' : 'Fijar'}
-                          </button>
+                      <article key={key} className="flex min-h-44 min-w-0 flex-col justify-between rounded-xl border border-emerald-800/70 bg-slate-950/70 p-3">
+                        <div>
+                          <p className="text-xs font-bold uppercase tracking-wider text-emerald-300">{label}</p>
+                          {!radar ? (
+                            <p className="mt-3 text-xs text-slate-400">Cargando...</p>
+                          ) : store?.available ? (
+                            <>
+                              {store.stale && (
+                                <p className="mt-1 text-[10px] font-semibold text-amber-300">
+                                  Último valor válido en caché · {store.cache_age_seconds}s
+                                </p>
+                              )}
+                              <p className="mt-2 text-sm text-slate-400">
+                                Spread neto: <strong className="text-emerald-300">{Number(store.spread_net).toFixed(3)}%</strong>
+                              </p>
+                              <div className="mt-3 space-y-2 text-xs leading-tight">
+                                <div className="flex items-center justify-between gap-1">
+                                  <span className="min-w-0 text-slate-300">
+                                    Compra pasiva{store.buy_position ? ` (Pos. ${store.buy_position})` : ''}: S/ {price(store.buy_price)} · {store.buy_bank}
+                                  </span>
+                                  <button onClick={() => copyPrice(store.buy_price)} className="shrink-0 rounded bg-emerald-900 px-2 py-1 text-[10px] font-bold text-emerald-200 hover:bg-emerald-800">
+                                    Copiar
+                                  </button>
+                                </div>
+                                <div className="flex items-center justify-between gap-1">
+                                  <span className="min-w-0 text-slate-300">
+                                    Venta rápida (Pos. 2): S/ {price(store.sell_price)} · {store.sell_bank}
+                                  </span>
+                                  <button onClick={() => copyPrice(store.sell_price)} className="shrink-0 rounded bg-emerald-900 px-2 py-1 text-[10px] font-bold text-emerald-200 hover:bg-emerald-800">
+                                    Copiar
+                                  </button>
+                                </div>
+                              </div>
+                            </>
+                          ) : (
+                            <p className="mt-3 text-xs text-slate-400">Sin suficientes anuncios elegibles para una vuelta de S/ 2,500.</p>
+                          )}
                         </div>
-                        {fixedPrice !== null && status.isDanger && (
-                          <p className="mt-1 text-[10px] font-bold text-red-300" role="alert">
-                            ¡AJUSTAR ANUNCIO! Mercado {tipo === 'COMPRA' ? 'bajó' : 'subió'}
-                          </p>
-                        )}
-                        {fixedPrice !== null && status.hasMarketPrice && !status.isDanger && (
-                          <p className="mt-1 text-[10px] font-semibold text-green-300" aria-live="polite">
-                            Anuncio protegido (OK)
-                          </p>
-                        )}
-                        {fixedPrice !== null && !status.hasMarketPrice && (
-                          <p className="mt-1 text-[10px] text-slate-400" aria-live="polite">
-                            Esperando precio...
-                          </p>
-                        )}
-                      </div>
+                        <p className="mt-3 text-xs font-bold text-green-300">
+                          Vuelta S/ 2,500: {store?.available ? `S/ ${money(store.net_profit_2500)}` : '—'}
+                        </p>
+                      </article>
                     );
                   })}
+
+                  {protectedAdsCard}
                 </div>
-              </article>
-              <div style={{ gridColumn: '1 / -1' }} className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
-                <span>{radar.lote_abierto ? `Lote abierto · costo S/ ${price(radar.costo_base_usdt)}/USDT · piso S/ ${price(radar.piso_minimo_venta)}` : 'Sin lote abierto · costo base según compra sugerida'}</span>
-                <span>Actualizado: {new Date(radar.actualizado_en).toLocaleTimeString('es-PE')}</span>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
+                <span>{!radar ? 'Cargando...' : radar.lote_abierto ? `Lote abierto · costo S/ ${price(radar.costo_base_usdt)}/${radar.signal_asset} · piso S/ ${price(radar.piso_minimo_venta)}` : 'Sin lote abierto · costo base según compra sugerida'}</span>
+                <span>Actualizado: {radar ? new Date(radar.actualizado_en).toLocaleTimeString('es-PE') : '—'}</span>
               </div>
             </div>
-            </div>
-          )}
           {copyMessage && <p className="mt-3 text-right text-xs text-green-300" aria-live="polite">{copyMessage}</p>}
         </section>
 
