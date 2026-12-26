@@ -1327,6 +1327,88 @@ async def scan_small_binance_orders(request: SmallOrderScanRequest):
         return result
 
 
+def _evaluate_top10_p2p_pairs(sell_book, buy_book, capital):
+    fee_rate = Decimal("0.0025")
+    buy_candidates = [
+        (position, Decimal(str(ad["price"])))
+        for position, ad in enumerate(sell_book, start=1)
+        if Decimal(str(ad["price"])) > 0
+    ]
+    sell_candidates = [
+        (position, Decimal(str(ad["price"])))
+        for position, ad in enumerate(buy_book, start=1)
+        if Decimal(str(ad["price"])) > 0
+    ]
+
+    pairs = []
+    for buy_position, buy_price in buy_candidates:
+        for sell_position, sell_price in sell_candidates:
+            net_per_usdt = sell_price - buy_price - (buy_price + sell_price) * fee_rate
+            net_profit = capital / buy_price * net_per_usdt
+            pairs.append({
+                "posicion_compra": buy_position,
+                "precio_compra": buy_price,
+                "posicion_venta": sell_position,
+                "precio_venta": sell_price,
+                "ganancia_neta_vuelta": net_profit,
+            })
+
+    profitable_pairs = [pair for pair in pairs if pair["ganancia_neta_vuelta"] > 0]
+    if profitable_pairs:
+        selected = min(
+            profitable_pairs,
+            key=lambda pair: (
+                pair["posicion_compra"] + pair["posicion_venta"],
+                max(pair["posicion_compra"], pair["posicion_venta"]),
+                -pair["ganancia_neta_vuelta"],
+            ),
+        )
+        return {
+            **selected,
+            "rentable_en_top10": True,
+            "punto_equilibrio": None,
+            "combinaciones": pairs,
+        }
+
+    if buy_candidates:
+        buy_position, buy_price = min(
+            buy_candidates,
+            key=lambda candidate: (candidate[1], candidate[0]),
+        )
+        break_even = buy_price * (Decimal("1") + fee_rate) / (Decimal("1") - fee_rate)
+        price_tick = Decimal("0.001")
+        minimum_profitable_sell = (
+            (break_even / price_tick).to_integral_value(rounding=ROUND_CEILING) * price_tick
+        )
+        if minimum_profitable_sell <= break_even:
+            minimum_profitable_sell += price_tick
+        net_per_usdt = (
+            minimum_profitable_sell - buy_price
+            - (buy_price + minimum_profitable_sell) * fee_rate
+        )
+        return {
+            "posicion_compra": buy_position,
+            "precio_compra": buy_price,
+            "posicion_venta": len(sell_candidates) + 1 if sell_candidates else 0,
+            "precio_venta": minimum_profitable_sell,
+            "ganancia_neta_vuelta": capital / buy_price * net_per_usdt,
+            "rentable_en_top10": False,
+            "punto_equilibrio": break_even,
+            "combinaciones": pairs,
+        }
+
+    return {
+        "posicion_compra": 0,
+        "precio_compra": Decimal("0"),
+        "posicion_venta": 0,
+        "precio_venta": Decimal("0"),
+        "ganancia_neta_vuelta": Decimal("0"),
+        "rentable_en_top10": False,
+        "punto_equilibrio": None,
+        "combinaciones": pairs,
+    }
+
+
 @app.post("/api/ia/analizar-p2p", response_model=P2PAnalysisResponse)
 async def analyze_p2p_with_gemini(request: P2PAnalysisRequest):
     api_key = os.getenv("GEMINI_API_KEY")
@@ -1350,10 +1432,16 @@ async def analyze_p2p_with_gemini(request: P2PAnalysisRequest):
         )
     sell_book = scan["books"]["SELL"][:10]
     buy_book = scan["books"]["BUY"][:10]
+    top10_evaluation = _evaluate_top10_p2p_pairs(
+        sell_book,
+        buy_book,
+        request.capital,
+    )
 
     def compact_ads(ads):
         return [
             {
+                "puesto": position,
                 "anunciante": ad.get("advertiser_name"),
                 "precio_pen": ad["price"],
                 "disponible_pen": ad["available_pen"],
@@ -1361,7 +1449,7 @@ async def analyze_p2p_with_gemini(request: P2PAnalysisRequest):
                 "metodos_pago": ad["payment_methods"],
                 "tiempo_pago_min": ad.get("time_limit_min"),
             }
-            for ad in ads
+            for position, ad in enumerate(ads, start=1)
         ]
 
     analysis_context = {
@@ -1369,7 +1457,9 @@ async def analyze_p2p_with_gemini(request: P2PAnalysisRequest):
         "pay_types": request.pay_types,
         "include_unverified": request.include_unverified,
         "capital": float(request.capital),
-        "commission_pct": float(request.commission_pct),
+        "commission_pct": 0.50,
+        "comision_compra_pct": 0.25,
+        "comision_venta_pct": 0.25,
         "active_buy_price": (
             float(request.active_buy_price)
             if request.active_buy_price is not None else None
@@ -1380,13 +1470,45 @@ async def analyze_p2p_with_gemini(request: P2PAnalysisRequest):
         ),
         "sell_book_top10_desc": compact_ads(sell_book),
         "buy_book_top10_asc": compact_ads(buy_book),
+        "combinaciones_top10": [
+            {
+                "posicion_compra": pair["posicion_compra"],
+                "precio_compra": float(pair["precio_compra"]),
+                "posicion_venta": pair["posicion_venta"],
+                "precio_venta": float(pair["precio_venta"]),
+                "ganancia_neta_vuelta": float(pair["ganancia_neta_vuelta"]),
+            }
+            for pair in top10_evaluation["combinaciones"]
+        ],
+        "mejor_combinacion_rentable": (
+            {
+                "posicion_compra": top10_evaluation["posicion_compra"],
+                "precio_compra": float(top10_evaluation["precio_compra"]),
+                "posicion_venta": top10_evaluation["posicion_venta"],
+                "precio_venta": float(top10_evaluation["precio_venta"]),
+                "ganancia_neta_vuelta": float(top10_evaluation["ganancia_neta_vuelta"]),
+            }
+            if top10_evaluation["rentable_en_top10"] else None
+        ),
+        "precio_minimo_venta_rentable": (
+            float(top10_evaluation["precio_venta"])
+            if not top10_evaluation["rentable_en_top10"]
+            and top10_evaluation["precio_venta"] > 0
+            else None
+        ),
     }
     system_instruction = (
-        "Eres analista de Binance P2P Perú para una operación Maker pequeña. "
-        "Interpreta SELL descendente como compra y BUY ascendente como venta; compara "
-        "los precios activos con esos libros. Recomienda estar en primera hoja sin perder "
-        "por comisiones y usa ESPERAR si el neto no es positivo. No inventes datos. "
-        "Responde en español solo con el JSON del esquema y una razón de máximo dos líneas."
+        "Analiza solo los puestos #1-#10 de la primera página para el monto filtrado "
+        "(prioridad S/30-S/50). SELL descendente es COMPRA; BUY ascendente es VENTA. "
+        "Prioriza rotación rápida cerca del #1, pero evita guerras de precio: en COMPRA "
+        "elige el precio más alto que conserve margen; si no, baja dentro del Top 10. "
+        "En VENTA nunca cruces por debajo del punto de equilibrio. La comisión total es "
+        "siempre 0.50% (0.25% por lado). Si alguna combinación Top 10 tiene neto > S/0.00 "
+        "para el capital indicado, debes elegir una combinación rentable y usar MANTENER "
+        "o SUBIR_COMPRA; está prohibido responder ESPERAR. Usa ESPERAR solo si ninguna "
+        "combinación Top 10 da neto positivo e indica el precio mínimo de venta rentable. "
+        "Usa los cálculos y puestos entregados, no inventes datos. Español, JSON estricto "
+        "del esquema y razón de máximo dos líneas."
     )
 
     client = genai.Client(api_key=api_key)
@@ -1433,8 +1555,43 @@ async def analyze_p2p_with_gemini(request: P2PAnalysisRequest):
             detail="Gemini devolvió una recomendación con formato inválido.",
         ) from exc
 
-    reason_lines = [line.strip() for line in recommendation.razon.splitlines() if line.strip()]
-    recommendation.razon = " ".join(reason_lines[:2])
+    if top10_evaluation["rentable_en_top10"]:
+        if recommendation.accion not in ("MANTENER", "SUBIR_COMPRA"):
+            recommendation.accion = "SUBIR_COMPRA"
+        recommendation.precio_compra_sugerido = float(top10_evaluation["precio_compra"])
+        recommendation.precio_venta_sugerido = float(top10_evaluation["precio_venta"])
+        recommendation.posicion_estimada_compra = top10_evaluation["posicion_compra"]
+        recommendation.posicion_estimada_venta = top10_evaluation["posicion_venta"]
+        recommendation.ganancia_neta_vuelta = float(
+            top10_evaluation["ganancia_neta_vuelta"]
+        )
+        recommendation.razon = (
+            f"Top 10 #{top10_evaluation['posicion_compra']}/"
+            f"#{top10_evaluation['posicion_venta']}: neto "
+            f"+S/ {top10_evaluation['ganancia_neta_vuelta']:.2f} tras comisión Maker 0.50%; "
+            "se prioriza rotación rápida con margen positivo."
+        )
+    else:
+        recommendation.accion = "ESPERAR"
+        recommendation.precio_compra_sugerido = float(top10_evaluation["precio_compra"])
+        recommendation.precio_venta_sugerido = float(top10_evaluation["precio_venta"])
+        recommendation.posicion_estimada_compra = top10_evaluation["posicion_compra"]
+        recommendation.posicion_estimada_venta = top10_evaluation["posicion_venta"]
+        recommendation.ganancia_neta_vuelta = float(
+            top10_evaluation["ganancia_neta_vuelta"]
+        )
+        if top10_evaluation["punto_equilibrio"] is not None:
+            recommendation.razon = (
+                "No hay combinación rentable en el Top 10. Para compra a "
+                f"S/ {top10_evaluation['precio_compra']:.3f}, vende desde "
+                f"S/ {top10_evaluation['precio_venta']:.3f} para superar el "
+                "punto de equilibrio con comisión Maker 0.50%."
+            )
+        else:
+            recommendation.razon = (
+                "No hay precios de compra válidos en el Top 10 para calcular una "
+                "combinación rentable ni su punto de equilibrio."
+            )
     return recommendation
 
 
