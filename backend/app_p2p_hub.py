@@ -1202,7 +1202,7 @@ async def radar_senal_automatica(
 
 
 SMALL_ORDER_PAYMENT_TYPES = {"Yape", "Interbank", "CreditBankofPeru"}
-SMALL_ORDER_MAX_PRICE_DEVIATION = Decimal("0.05")
+SMALL_ORDER_MAX_PRICE_DEVIATION = Decimal("0.015")
 
 
 def filter_small_order_price_outliers(ads):
@@ -1299,6 +1299,7 @@ async def scan_small_binance_orders(request: SmallOrderScanRequest):
                 and Decimal(str(ad["max_amount"])) >= request.amount
             ]
             filtered = filter_small_order_price_outliers(eligible)
+            # Apply outlier filtering first, then keep SELL descending and BUY ascending.
             eligible_books[trade_type] = sorted(
                 filtered,
                 key=lambda ad: Decimal(str(ad["price"])),
