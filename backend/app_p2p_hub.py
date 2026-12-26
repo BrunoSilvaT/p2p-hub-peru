@@ -1179,6 +1179,26 @@ async def radar_senal_automatica(
 
 
 SMALL_ORDER_PAYMENT_TYPES = {"Yape", "Interbank", "CreditBankofPeru"}
+SMALL_ORDER_MAX_PRICE_DEVIATION = Decimal("0.05")
+
+
+def filter_small_order_price_outliers(ads):
+    if not ads:
+        return []
+    prices = sorted(Decimal(str(ad["price"])) for ad in ads)
+    middle = len(prices) // 2
+    median = (
+        prices[middle]
+        if len(prices) % 2
+        else (prices[middle - 1] + prices[middle]) / Decimal("2")
+    )
+    if median <= 0:
+        return ads
+    return [
+        ad for ad in ads
+        if abs(Decimal(str(ad["price"])) - median)
+        <= median * SMALL_ORDER_MAX_PRICE_DEVIATION
+    ]
 
 
 @app.post("/api/binance/escaneo-pequeno")
@@ -1255,10 +1275,11 @@ async def scan_small_binance_orders(request: SmallOrderScanRequest):
                 if Decimal(str(ad["min_amount"])) <= request.amount
                 and Decimal(str(ad["max_amount"])) >= request.amount
             ]
+            filtered = filter_small_order_price_outliers(eligible)
             eligible_books[trade_type] = sorted(
-                eligible,
+                filtered,
                 key=lambda ad: Decimal(str(ad["price"])),
-                reverse=trade_type == "BUY",
+                reverse=trade_type == "SELL",
             )
 
         result = {
