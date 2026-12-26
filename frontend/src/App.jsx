@@ -268,7 +268,8 @@ const DashboardP2P = () => {
   const [syncing, setSyncing] = useState(false);
   const [syncMessage, setSyncMessage] = useState('');
   const syncInFlightRef = useRef(false);
-  const [minimumProfitTarget, setMinimumProfitTarget] = useState('1.00');
+  const [minimumProfitTarget, setMinimumProfitTarget] = useState('0.30');
+  const [targetSellPrice, setTargetSellPrice] = useState('3.520');
   const [balanceDrafts, setBalanceDrafts] = useState(
     Object.fromEntries(BANKS.map(bank => [bank, '0.00'])),
   );
@@ -823,7 +824,7 @@ const DashboardP2P = () => {
     && Number.isFinite(parsedMinimumProfitTarget)
     && parsedMinimumProfitTarget >= 0
     ? parsedMinimumProfitTarget
-    : 1;
+    : 0.30;
   const smallOrderTop10 = evaluateSmallOrderTop10(
     smallOrderScan,
     effectiveMinimumProfitTarget,
@@ -871,6 +872,25 @@ const DashboardP2P = () => {
   const smallOrderNetProfitDescription = smallOrderNetProfit === null
     ? null
     : `${smallOrderNetProfit > 0 ? '+' : ''}S/ ${money(smallOrderNetProfit)}`;
+  const parsedTargetSellPrice = Number(targetSellPrice);
+  const effectiveTargetSellPrice = targetSellPrice.trim() !== ''
+    && Number.isFinite(parsedTargetSellPrice)
+    && parsedTargetSellPrice > 0
+    ? parsedTargetSellPrice
+    : null;
+  const protectedBuyPrice = Number(protectedAds.USDT.COMPRA);
+  const hasProtectedBuyPrice = protectedAds.USDT.COMPRA !== null
+    && Number.isFinite(protectedBuyPrice)
+    && protectedBuyPrice > 0;
+  const targetSaleBuyPrice = hasProtectedBuyPrice
+    ? protectedBuyPrice
+    : smallOrderScanReadyForAI
+      ? smallOrderScan.best_buy_price
+      : null;
+  const targetSaleRound = calculateMakerRound(targetSaleBuyPrice, effectiveTargetSellPrice);
+  const targetSaleBuySource = hasProtectedBuyPrice
+    ? 'Anuncio protegido USDT'
+    : 'Mejor puesto disponible de Compra';
   const smallOrderNetProfitDisplay = smallOrderNetProfit === null
     ? '—'
     : `${smallOrderNetProfit > 0 ? '+' : ''}S/ ${smallOrderNetProfit.toLocaleString('es-PE', {
@@ -898,14 +918,15 @@ const DashboardP2P = () => {
         label: `CONVIENE: Compra #${smallOrderBestPair.buyPosition} / Venta #${smallOrderBestPair.sellPosition}`,
         className: 'border-green-700 bg-green-950/50 text-green-300',
       }
-      : {
-        label: smallOrderNetProfit !== null && smallOrderNetProfit > 0
-          ? 'META NO ALCANZADA'
-          : 'NO CONVIENE - ESPERAR',
-        className: smallOrderNetProfit !== null && smallOrderNetProfit > 0
-          ? 'border-amber-700 bg-amber-950/40 text-amber-300'
-          : 'border-red-800 bg-red-950/40 text-red-300',
-      };
+      : smallOrderBestPair
+        ? {
+          label: `Top 1-10 máx: Compra #${smallOrderBestPair.buyPosition} / Venta #${smallOrderBestPair.sellPosition} (${smallOrderNetProfitDescription})`,
+          className: 'border-amber-700 bg-amber-950/40 text-amber-300',
+        }
+        : {
+          label: 'NO CONVIENE - ESPERAR',
+          className: 'border-red-800 bg-red-950/40 text-red-300',
+        };
   const smallOrderAds = smallOrderScanMatchesFilters
     ? smallOrderScan?.books?.[smallOrderSide] || []
     : [];
@@ -1462,12 +1483,24 @@ const DashboardP2P = () => {
                     className="w-20 rounded border border-slate-600 bg-slate-950 px-1.5 py-1 text-right text-xs text-white outline-none focus:border-cyan-400"
                   />
                 </label>
+                <label htmlFor="target-sell-price" className="flex items-center gap-1.5 text-[10px] font-semibold text-slate-300">
+                  Venta objetivo (S/)
+                  <input
+                    id="target-sell-price"
+                    type="number"
+                    min="0"
+                    step="0.001"
+                    value={targetSellPrice}
+                    onChange={event => setTargetSellPrice(event.target.value)}
+                    className="w-20 rounded border border-slate-600 bg-slate-950 px-1.5 py-1 text-right text-xs text-white outline-none focus:border-cyan-400"
+                  />
+                </label>
               </div>
-              <p className="mt-2 text-lg font-black leading-tight" aria-live="polite">{convenienceStatus.label}</p>
+              <p className="mt-2 break-words text-lg font-black leading-tight" aria-live="polite">{convenienceStatus.label}</p>
               {smallOrderScanReadyForAI && !hasTargetSmallOrderPair && (
                 <p className="mt-1 text-xs font-semibold">
                   {smallOrderBestPair && smallOrderProfitShortfall !== null
-                    ? `Mejor actual: ${smallOrderNetProfitDescription} · Falta S/ ${money(smallOrderProfitShortfall)} para meta`
+                    ? `Falta S/ ${money(smallOrderProfitShortfall)} para la meta de S/ ${money(effectiveMinimumProfitTarget)}`
                     : 'Sin combinaciones válidas en el Top 10.'}
                 </p>
               )}
@@ -1483,6 +1516,26 @@ const DashboardP2P = () => {
                   </p>
                 </div>
               )}
+              <div className="mt-3 rounded-lg border border-slate-700 bg-slate-950/60 p-3 text-xs">
+                <p className="font-bold text-slate-200">Estimado vendiendo al precio objetivo</p>
+                {targetSaleRound ? (
+                  <>
+                    <p className="mt-1 text-[10px] text-slate-400">
+                      Compra S/ {price(targetSaleRound.buyPrice)} · {targetSaleBuySource}
+                    </p>
+                    <p className="mt-1 flex justify-between gap-2">
+                      <span>Venta S/ {price(targetSaleRound.sellPrice)} · vuelta S/ 300</span>
+                      <strong className={targetSaleRound.netProfit > 0 ? 'text-green-300' : 'text-red-300'}>
+                        {targetSaleRound.netProfit > 0 ? '+' : ''}S/ {money(targetSaleRound.netProfit)}
+                      </strong>
+                    </p>
+                  </>
+                ) : (
+                  <p className="mt-1 text-[10px] text-slate-400">
+                    Ingresa una venta objetivo y espera un precio de compra disponible.
+                  </p>
+                )}
+              </div>
               <div className="mt-4 space-y-2 text-xs">
                 <p className="flex justify-between gap-2">
                   <span>Spread bruto</span>
