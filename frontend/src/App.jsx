@@ -2,6 +2,12 @@ import React, { useEffect, useRef, useState } from 'react';
 
 const API_URL = import.meta.env.VITE_API_URL || "http://127.0.0.1:8000";
 const BANKS = ['BCP', 'Interbank', 'BBVA', 'Yape'];
+const BANK_WEB_URLS = {
+  BCP: 'https://www.viabcp.com/',
+  Interbank: 'https://interbank.pe/',
+  BBVA: 'https://www.bbva.pe/',
+  Yape: 'https://www.yape.com.pe/',
+};
 const EMPTY_LIQUIDITY = BANKS.map(banco => ({
   banco,
   saldo_inicial: 0,
@@ -469,6 +475,8 @@ const DashboardP2P = () => {
     ? 'border-amber-500 bg-amber-500/10 text-amber-300'
     : 'border-green-500 bg-green-500/10 text-green-300';
   const passiveStores = radar?.passive_stores || {};
+  const buyOpenUrl = radar?.buy_perfil_url || radar?.buy_binance_url;
+  const sellOpenUrl = radar?.sell_perfil_url || radar?.sell_binance_url;
   const bestAlert = passiveStores.best_alert;
   const passiveStoreCards = [
     { key: 'usdt', label: 'TIENDA PASIVA USDT' },
@@ -667,9 +675,18 @@ const DashboardP2P = () => {
                       <p className="mt-3 text-lg font-bold">{radar?.buy_bank || 'Cargando...'}</p>
                       <p className="font-mono text-3xl font-extrabold text-white">S/ {radar ? price(radar.buy_price) : '—'}</p>
                     </div>
-                    <button disabled={!radar} onClick={() => copyPrice(radar.buy_price)} className="mt-3 self-start rounded-lg bg-sky-700 px-3 py-1.5 text-xs font-bold hover:bg-sky-600 disabled:opacity-50">
-                      Copiar
-                    </button>
+                    <div className="mt-3 flex items-center gap-2">
+                      <button disabled={!radar} onClick={() => copyPrice(radar.buy_price)} className="rounded-lg bg-sky-700 px-3 py-1.5 text-xs font-bold hover:bg-sky-600 disabled:opacity-50">
+                        Copiar
+                      </button>
+                      {buyOpenUrl ? (
+                        <a href={buyOpenUrl} target="_blank" rel="noopener noreferrer" className="rounded-lg bg-slate-700 px-3 py-1.5 text-xs font-bold hover:bg-slate-600">
+                          Abrir
+                        </a>
+                      ) : (
+                        <span className="rounded-lg bg-slate-800 px-3 py-1.5 text-xs font-bold text-slate-500">Abrir</span>
+                      )}
+                    </div>
                   </article>
 
                   <article className="flex min-h-36 min-w-0 flex-col justify-between rounded-xl border border-violet-800/70 bg-slate-950/70 p-4">
@@ -678,9 +695,18 @@ const DashboardP2P = () => {
                       <p className="mt-3 text-lg font-bold">{radar?.sell_bank || 'Cargando...'}</p>
                       <p className="font-mono text-3xl font-extrabold text-white">S/ {radar ? price(radar.sell_price) : '—'}</p>
                     </div>
-                    <button disabled={!radar} onClick={() => copyPrice(radar.sell_price)} className="mt-3 self-start rounded-lg bg-violet-700 px-3 py-1.5 text-xs font-bold hover:bg-violet-600 disabled:opacity-50">
-                      Copiar
-                    </button>
+                    <div className="mt-3 flex items-center gap-2">
+                      <button disabled={!radar} onClick={() => copyPrice(radar.sell_price)} className="rounded-lg bg-violet-700 px-3 py-1.5 text-xs font-bold hover:bg-violet-600 disabled:opacity-50">
+                        Copiar
+                      </button>
+                      {sellOpenUrl ? (
+                        <a href={sellOpenUrl} target="_blank" rel="noopener noreferrer" className="rounded-lg bg-slate-700 px-3 py-1.5 text-xs font-bold hover:bg-slate-600">
+                          Abrir
+                        </a>
+                      ) : (
+                        <span className="rounded-lg bg-slate-800 px-3 py-1.5 text-xs font-bold text-slate-500">Abrir</span>
+                      )}
+                    </div>
                   </article>
                   {bestAlertCard}
                 </div>
@@ -709,17 +735,35 @@ const DashboardP2P = () => {
                                   <span className="min-w-0 text-slate-300">
                                     Compra pasiva{store.buy_position ? ` (Pos. ${store.buy_position})` : ''}: S/ {price(store.buy_price)} · {store.buy_bank}
                                   </span>
-                                  <button onClick={() => copyPrice(store.buy_price)} className="shrink-0 rounded bg-emerald-900 px-2 py-1 text-[10px] font-bold text-emerald-200 hover:bg-emerald-800">
-                                    Copiar
-                                  </button>
+                                  <div className="flex shrink-0 items-center gap-1">
+                                    <button onClick={() => copyPrice(store.buy_price)} className="rounded bg-emerald-900 px-2 py-1 text-[10px] font-bold text-emerald-200 hover:bg-emerald-800">
+                                      Copiar
+                                    </button>
+                                    {store.buy_perfil_url || store.buy_binance_url ? (
+                                      <a href={store.buy_perfil_url || store.buy_binance_url} target="_blank" rel="noopener noreferrer" className="rounded bg-slate-700 px-2 py-1 text-[10px] font-bold text-slate-200 hover:bg-slate-600">
+                                        Abrir
+                                      </a>
+                                    ) : (
+                                      <span className="rounded bg-slate-800 px-2 py-1 text-[10px] font-bold text-slate-500">Abrir</span>
+                                    )}
+                                  </div>
                                 </div>
                                 <div className="flex items-center justify-between gap-1">
                                   <span className="min-w-0 text-slate-300">
                                     Venta rápida (Pos. 2): S/ {price(store.sell_price)} · {store.sell_bank}
                                   </span>
-                                  <button onClick={() => copyPrice(store.sell_price)} className="shrink-0 rounded bg-emerald-900 px-2 py-1 text-[10px] font-bold text-emerald-200 hover:bg-emerald-800">
-                                    Copiar
-                                  </button>
+                                  <div className="flex shrink-0 items-center gap-1">
+                                    <button onClick={() => copyPrice(store.sell_price)} className="rounded bg-emerald-900 px-2 py-1 text-[10px] font-bold text-emerald-200 hover:bg-emerald-800">
+                                      Copiar
+                                    </button>
+                                    {store.sell_perfil_url || store.sell_binance_url ? (
+                                      <a href={store.sell_perfil_url || store.sell_binance_url} target="_blank" rel="noopener noreferrer" className="rounded bg-slate-700 px-2 py-1 text-[10px] font-bold text-slate-200 hover:bg-slate-600">
+                                        Abrir
+                                      </a>
+                                    ) : (
+                                      <span className="rounded bg-slate-800 px-2 py-1 text-[10px] font-bold text-slate-500">Abrir</span>
+                                    )}
+                                  </div>
                                 </div>
                               </div>
                             </>
@@ -766,7 +810,11 @@ const DashboardP2P = () => {
                     style={{ padding: '12px' }}
                     className={`min-w-0 rounded-xl border ${low ? 'border-amber-700/70 bg-amber-950/20' : 'border-slate-800 bg-slate-900'}`}
                   >
-                    <h3 className="truncate text-xs font-bold sm:text-sm">{bank}</h3>
+                    <h3 className="truncate text-xs font-bold sm:text-sm">
+                      <a href={BANK_WEB_URLS[bank]} target="_blank" rel="noopener noreferrer" className="hover:text-sky-300 hover:underline">
+                        {bank}
+                      </a>
+                    </h3>
                     <p className="mt-1 truncate font-mono text-lg font-bold sm:text-xl">S/ {money(balance.saldo_disponible)}</p>
                     <div className="mt-2 flex items-center justify-between gap-2">
                       <p className="whitespace-nowrap text-[10px] text-slate-400 sm:text-xs">

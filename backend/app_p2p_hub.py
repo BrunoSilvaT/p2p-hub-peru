@@ -281,6 +281,32 @@ binance_request_lock = asyncio.Lock()
 last_binance_request_at = 0.0
 passive_store_cache = {}
 passive_store_locks = {}
+BINANCE_PAYMENT_CODES = {
+    "BCP": "CreditBankofPeru",
+    "Interbank": "Interbank",
+    "BBVA": "BBVABank",
+    "Yape": "Yape",
+}
+
+
+def binance_trade_url(asset, trade_type, bank):
+    payment_code = BINANCE_PAYMENT_CODES.get(bank)
+    if not payment_code:
+        return None
+    trade_tab = "sell" if trade_type == "SELL" else "buy"
+    return (
+        f"https://p2p.binance.com/es/trade/{trade_tab}/{asset}"
+        f"?{urlencode({'fiat': 'PEN', 'payment': payment_code})}"
+    )
+
+
+def advertiser_profile_url(advertiser_no):
+    if not advertiser_no:
+        return None
+    return (
+        "https://p2p.binance.com/es/advertiserDetail?"
+        f"{urlencode({'advertiserNo': advertiser_no})}"
+    )
 
 
 async def scan_binance_p2p(asset: str = "USDT", fiat: str = "PEN", trade_type: str = "BUY", pay_types: List[str] = []):
@@ -339,6 +365,12 @@ async def scan_binance_p2p(asset: str = "USDT", fiat: str = "PEN", trade_type: s
             
             ads.append({
                 "adv_id": adv.get("advNo"),
+                "advNo": adv.get("advNo"),
+                "advertiserNo": (
+                    advertiser.get("userNo")
+                    or advertiser.get("advertiserNo")
+                    or adv.get("advertiserNo")
+                ),
                 "advertiser_name": advertiser.get("nickName"),
                 "price": price,
                 "min_amount": min_amount,
@@ -575,8 +607,16 @@ async def _evaluar_tienda_pasiva(
         "available": False,
         "buy_price": None,
         "buy_bank": None,
+        "buy_advNo": None,
+        "buy_advertiserNo": None,
+        "buy_binance_url": None,
+        "buy_perfil_url": None,
         "sell_price": None,
         "sell_bank": None,
+        "sell_advNo": None,
+        "sell_advertiserNo": None,
+        "sell_binance_url": None,
+        "sell_perfil_url": None,
         "buy_position": None,
         "spread_net": None,
         "net_profit_2500": None,
@@ -656,8 +696,20 @@ async def _evaluar_tienda_pasiva(
             "available": True,
             "buy_price": float(buy_price),
             "buy_bank": "Libro vacío (Sé el 1ro)",
+            "buy_advNo": None,
+            "buy_advertiserNo": None,
+            "buy_binance_url": None,
+            "buy_perfil_url": None,
             "sell_price": float(sell_price),
             "sell_bank": ad_bank_name(sell_ad),
+            "sell_advNo": sell_ad.get("advNo"),
+            "sell_advertiserNo": sell_ad.get("advertiserNo"),
+            "sell_binance_url": binance_trade_url(
+                asset, "BUY", ad_bank_name(sell_ad)
+            ),
+            "sell_perfil_url": advertiser_profile_url(
+                sell_ad.get("advertiserNo")
+            ),
             "buy_position": None,
             "spread_net": float(spread_net),
             "net_profit_2500": float(profit.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),
@@ -711,8 +763,24 @@ async def _evaluar_tienda_pasiva(
         "available": True,
         "buy_price": float(buy_price),
         "buy_bank": ad_bank_name(buy_ad),
+        "buy_advNo": buy_ad.get("advNo"),
+        "buy_advertiserNo": buy_ad.get("advertiserNo"),
+        "buy_binance_url": binance_trade_url(
+            asset, "SELL", ad_bank_name(buy_ad)
+        ),
+        "buy_perfil_url": advertiser_profile_url(
+            buy_ad.get("advertiserNo")
+        ),
         "sell_price": float(sell_price),
         "sell_bank": ad_bank_name(sell_ad),
+        "sell_advNo": sell_ad.get("advNo"),
+        "sell_advertiserNo": sell_ad.get("advertiserNo"),
+        "sell_binance_url": binance_trade_url(
+            asset, "BUY", ad_bank_name(sell_ad)
+        ),
+        "sell_perfil_url": advertiser_profile_url(
+            sell_ad.get("advertiserNo")
+        ),
         "buy_position": position,
         "spread_net": float(spread_net),
         "net_profit_2500": float(profit.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),
@@ -836,19 +904,27 @@ async def radar_senal_automatica(min_yape: float = 100.0, min_bancos: float = 10
                 key=lambda ad: Decimal(str(ad["price"])),
             )
             if public_buy_ads:
-                top2 = public_buy_ads[min(1, len(public_buy_ads) - 1)]
+                buy_ad = public_buy_ads[min(1, len(public_buy_ads) - 1)]
                 maker_buy = (
-                    Decimal(str(top2["price"])) + mill
+                    Decimal(str(buy_ad["price"])) + mill
                 ).quantize(mill, rounding=ROUND_HALF_UP)
                 if PEN_RADAR_PRICE_MIN <= maker_buy <= PEN_RADAR_PRICE_MAX:
-                    buy_opportunities.append({"banco": bank, "precio": maker_buy})
+                    buy_opportunities.append({
+                        "banco": bank,
+                        "precio": maker_buy,
+                        "ad": buy_ad,
+                    })
             if public_sell_ads:
-                top2 = public_sell_ads[min(1, len(public_sell_ads) - 1)]
+                sell_ad = public_sell_ads[min(1, len(public_sell_ads) - 1)]
                 maker_sell = (
-                    Decimal(str(top2["price"])) - mill
+                    Decimal(str(sell_ad["price"])) - mill
                 ).quantize(mill, rounding=ROUND_HALF_UP)
                 if PEN_RADAR_PRICE_MIN <= maker_sell <= PEN_RADAR_PRICE_MAX:
-                    sell_opportunities.append({"banco": bank, "precio": maker_sell})
+                    sell_opportunities.append({
+                        "banco": bank,
+                        "precio": maker_sell,
+                        "ad": sell_ad,
+                    })
         if not buy_opportunities or not sell_opportunities:
             return None
         maker_buy = max(buy_opportunities, key=lambda opportunity: opportunity["precio"])
@@ -921,8 +997,24 @@ async def radar_senal_automatica(min_yape: float = 100.0, min_bancos: float = 10
             "mode": "DIRECTO",
             "buy_price": direct_buy["precio"],
             "buy_bank": direct_buy["banco"],
+            "buy_advNo": direct_buy["ad"].get("advNo"),
+            "buy_advertiserNo": direct_buy["ad"].get("advertiserNo"),
+            "buy_binance_url": binance_trade_url(
+                "USDT", "SELL", direct_buy["banco"]
+            ),
+            "buy_perfil_url": advertiser_profile_url(
+                direct_buy["ad"].get("advertiserNo")
+            ),
             "sell_price": direct_sell["precio"],
             "sell_bank": direct_sell["banco"],
+            "sell_advNo": direct_sell["ad"].get("advNo"),
+            "sell_advertiserNo": direct_sell["ad"].get("advertiserNo"),
+            "sell_binance_url": binance_trade_url(
+                "USDT", "BUY", direct_sell["banco"]
+            ),
+            "sell_perfil_url": advertiser_profile_url(
+                direct_sell["ad"].get("advertiserNo")
+            ),
             "spread_net": direct_spread,
             "profit_2500": direct_profit_2500,
         })
@@ -954,8 +1046,16 @@ async def radar_senal_automatica(min_yape: float = 100.0, min_bancos: float = 10
                 "mode": "PASIVA",
                 "buy_price": Decimal(str(store["buy_price"])),
                 "buy_bank": store["buy_bank"],
+                "buy_advNo": store.get("buy_advNo"),
+                "buy_advertiserNo": store.get("buy_advertiserNo"),
+                "buy_binance_url": store.get("buy_binance_url"),
+                "buy_perfil_url": store.get("buy_perfil_url"),
                 "sell_price": Decimal(str(store["sell_price"])),
                 "sell_bank": store["sell_bank"],
+                "sell_advNo": store.get("sell_advNo"),
+                "sell_advertiserNo": store.get("sell_advertiserNo"),
+                "sell_binance_url": store.get("sell_binance_url"),
+                "sell_perfil_url": store.get("sell_perfil_url"),
                 "spread_net": Decimal(str(store["spread_net"])),
                 "profit_2500": Decimal(str(store["net_profit_2500"])),
             })
@@ -969,8 +1069,16 @@ async def radar_senal_automatica(min_yape: float = 100.0, min_bancos: float = 10
             "mode": "DIRECTO",
             "buy_price": Decimal("0"),
             "buy_bank": "—",
+            "buy_advNo": None,
+            "buy_advertiserNo": None,
+            "buy_binance_url": None,
+            "buy_perfil_url": None,
             "sell_price": Decimal("0"),
             "sell_bank": "—",
+            "sell_advNo": None,
+            "sell_advertiserNo": None,
+            "sell_binance_url": None,
+            "sell_perfil_url": None,
             "spread_net": Decimal("0"),
             "profit_2500": Decimal("0"),
         }
@@ -994,8 +1102,16 @@ async def radar_senal_automatica(min_yape: float = 100.0, min_bancos: float = 10
         "venta_precio": float(winner["sell_price"]),
         "buy_bank": winner["buy_bank"],
         "buy_price": float(winner["buy_price"]),
+        "buy_advNo": winner.get("buy_advNo"),
+        "buy_advertiserNo": winner.get("buy_advertiserNo"),
+        "buy_binance_url": winner.get("buy_binance_url"),
+        "buy_perfil_url": winner.get("buy_perfil_url"),
         "sell_bank": winner["sell_bank"],
         "sell_price": float(winner["sell_price"]),
+        "sell_advNo": winner.get("sell_advNo"),
+        "sell_advertiserNo": winner.get("sell_advertiserNo"),
+        "sell_binance_url": winner.get("sell_binance_url"),
+        "sell_perfil_url": winner.get("sell_perfil_url"),
         "ganancia_2500": float(profit_2500.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),
         "ganancia_5000": float(profit_5000.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),
         "banco_compra_optimo": winner["buy_bank"],
