@@ -4,6 +4,7 @@ from fastapi.responses import StreamingResponse
 import sqlite3
 import psycopg2
 from psycopg2.extras import DictCursor
+import json
 import httpx
 import asyncio
 import io
@@ -18,10 +19,12 @@ from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlencode
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
-from pydantic import BaseModel, Field
-from typing import List, Optional, Dict
+from pydantic import BaseModel, Field, ValidationError
+from typing import List, Optional, Dict, Literal
 from datetime import datetime, timezone
 from dotenv import load_dotenv
+from google import genai
+from google.genai.errors import APIError
 
 load_dotenv(dotenv_path=Path(__file__).resolve().with_name(".env"))
 
@@ -179,6 +182,26 @@ class SmallOrderScanRequest(BaseModel):
     amount: Decimal = Field(default=Decimal("50"), ge=30, le=50000)
     pay_types: List[str] = Field(default_factory=list)
     include_unverified: bool = True
+
+
+class P2PAnalysisRequest(BaseModel):
+    amount: Decimal = Field(default=Decimal("50"), ge=30, le=50000)
+    pay_types: List[str] = Field(default_factory=list, max_length=3)
+    include_unverified: bool = True
+    capital: Decimal = Field(default=Decimal("300"), gt=0, le=1000000)
+    commission_pct: Decimal = Field(default=Decimal("0.50"), ge=0, le=5)
+    active_buy_price: Optional[Decimal] = Field(default=None, gt=0)
+    active_sell_price: Optional[Decimal] = Field(default=None, gt=0)
+
+
+class P2PAnalysisResponse(BaseModel):
+    accion: Literal["MANTENER", "SUBIR_COMPRA", "BAJAR_COMPRA", "ESPERAR"]
+    precio_compra_sugerido: float = Field(ge=0)
+    precio_venta_sugerido: float = Field(ge=0)
+    posicion_estimada_compra: int = Field(ge=0)
+    posicion_estimada_venta: int = Field(ge=0)
+    ganancia_neta_vuelta: float
+    razon: str = Field(min_length=1, max_length=500)
 
 
 # Lógica del Escáner de Binance
@@ -1302,6 +1325,117 @@ async def scan_small_binance_orders(request: SmallOrderScanRequest):
             "result": result,
         }
         return result
+
+
+@app.post("/api/ia/analizar-p2p", response_model=P2PAnalysisResponse)
+async def analyze_p2p_with_gemini(request: P2PAnalysisRequest):
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        raise HTTPException(
+            status_code=503,
+            detail="GEMINI_API_KEY no está configurada en el backend.",
+        )
+
+    scan = await scan_small_binance_orders(
+        SmallOrderScanRequest(
+            amount=request.amount,
+            pay_types=request.pay_types,
+            include_unverified=request.include_unverified,
+        )
+    )
+    if scan.get("stale"):
+        raise HTTPException(
+            status_code=503,
+            detail="Binance no respondió; no se analizarán precios desactualizados.",
+        )
+    sell_book = scan["books"]["SELL"][:10]
+    buy_book = scan["books"]["BUY"][:10]
+
+    def compact_ads(ads):
+        return [
+            {
+                "anunciante": ad.get("advertiser_name"),
+                "precio_pen": ad["price"],
+                "disponible_pen": ad["available_pen"],
+                "limites_pen": [ad["min_amount"], ad["max_amount"]],
+                "metodos_pago": ad["payment_methods"],
+                "tiempo_pago_min": ad.get("time_limit_min"),
+            }
+            for ad in ads
+        ]
+
+    analysis_context = {
+        "amount": float(request.amount),
+        "pay_types": request.pay_types,
+        "include_unverified": request.include_unverified,
+        "capital": float(request.capital),
+        "commission_pct": float(request.commission_pct),
+        "active_buy_price": (
+            float(request.active_buy_price)
+            if request.active_buy_price is not None else None
+        ),
+        "active_sell_price": (
+            float(request.active_sell_price)
+            if request.active_sell_price is not None else None
+        ),
+        "sell_book_top10_desc": compact_ads(sell_book),
+        "buy_book_top10_asc": compact_ads(buy_book),
+    }
+    system_instruction = (
+        "Eres analista de Binance P2P Perú para una operación Maker pequeña. "
+        "Interpreta SELL descendente como compra y BUY ascendente como venta; compara "
+        "los precios activos con esos libros. Recomienda estar en primera hoja sin perder "
+        "por comisiones y usa ESPERAR si el neto no es positivo. No inventes datos. "
+        "Responde en español solo con el JSON del esquema y una razón de máximo dos líneas."
+    )
+
+    client = genai.Client(api_key=api_key)
+    try:
+        async with client.aio as async_client:
+            interaction = await asyncio.wait_for(
+                async_client.interactions.create(
+                    model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
+                    system_instruction=system_instruction,
+                    input=json.dumps(analysis_context, ensure_ascii=False),
+                    response_format={
+                        "type": "text",
+                        "mime_type": "application/json",
+                        "schema": P2PAnalysisResponse.model_json_schema(),
+                    },
+                    generation_config={
+                        "thinking_level": "low",
+                        "max_output_tokens": 400,
+                    },
+                    store=False,
+                ),
+                timeout=15.0,
+            )
+    except asyncio.TimeoutError as exc:
+        raise HTTPException(
+            status_code=504,
+            detail="Gemini no respondió dentro de 15 segundos; vuelve a intentarlo.",
+        ) from exc
+    except APIError as exc:
+        logger.warning("Gemini rechazó el análisis P2P: %s", exc)
+        raise HTTPException(
+            status_code=502,
+            detail="Gemini no pudo completar el análisis P2P.",
+        ) from exc
+    finally:
+        client.close()
+
+    try:
+        recommendation = P2PAnalysisResponse.model_validate_json(interaction.output_text)
+    except (ValidationError, TypeError, json.JSONDecodeError) as exc:
+        logger.warning("Gemini devolvió JSON inválido para el análisis P2P: %s", exc)
+        raise HTTPException(
+            status_code=502,
+            detail="Gemini devolvió una recomendación con formato inválido.",
+        ) from exc
+
+    reason_lines = [line.strip() for line in recommendation.razon.splitlines() if line.strip()]
+    recommendation.razon = " ".join(reason_lines[:2])
+    return recommendation
 
 
 @app.post("/binance/sincronizar")

@@ -143,6 +143,9 @@ const DashboardP2P = () => {
   const [smallOrderScan, setSmallOrderScan] = useState(null);
   const [smallOrderScanError, setSmallOrderScanError] = useState('');
   const [smallOrderScanLoading, setSmallOrderScanLoading] = useState(false);
+  const [aiRecommendation, setAiRecommendation] = useState(null);
+  const [aiAnalysisError, setAiAnalysisError] = useState('');
+  const [aiAnalysisLoading, setAiAnalysisLoading] = useState(false);
   const audioContextRef = useRef(null);
   const soundEnabledRef = useRef(false);
   const previousSignalRef = useRef(false);
@@ -409,6 +412,11 @@ const DashboardP2P = () => {
   }, [smallOrderAmount, smallOrderPayTypes, includeUnverified]);
 
   useEffect(() => {
+    setAiRecommendation(null);
+    setAiAnalysisError('');
+  }, [smallOrderAmount, smallOrderPayTypes, includeUnverified, capitalVuelta]);
+
+  useEffect(() => {
     let active = true;
     requestJson(`${API_URL}/anuncios-protegidos`, {
       method: 'POST',
@@ -481,6 +489,34 @@ const DashboardP2P = () => {
       setCopyMessage('No se pudo copiar el precio');
     }
     window.setTimeout(() => setCopyMessage(''), 2000);
+  };
+
+  const analyzeP2PWithAI = async () => {
+    setAiAnalysisLoading(true);
+    setAiAnalysisError('');
+    try {
+      const result = await requestJson(`${API_URL}/api/ia/analizar-p2p`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          amount: Number(smallOrderAmount),
+          pay_types: smallOrderPayTypes,
+          include_unverified: includeUnverified,
+          capital: Number(capitalVuelta),
+          commission_pct: 0.5,
+          active_buy_price: smallOrderScan?.best_buy_price ?? null,
+          active_sell_price: smallOrderScan?.best_sell_price ?? null,
+        }),
+      });
+      setAiRecommendation({
+        ...result,
+        capital_vuelta: Number(capitalVuelta),
+      });
+    } catch (error) {
+      setAiAnalysisError(error.message);
+    } finally {
+      setAiAnalysisLoading(false);
+    }
   };
 
   const toggleProtectedAd = (asset, tipo) => {
@@ -1100,6 +1136,44 @@ const DashboardP2P = () => {
               <p className="mt-3 text-[10px] opacity-70">
                 Verde: ≥ S/ 0.030/USDT · Amarillo: S/ 0.018–0.029 · Rojo: &lt; S/ 0.018.
               </p>
+              <button
+                type="button"
+                onClick={analyzeP2PWithAI}
+                disabled={!smallOrderScan || smallOrderScanLoading || aiAnalysisLoading}
+                className="mt-4 w-full rounded-lg bg-cyan-700 px-3 py-2 text-xs font-bold text-white hover:bg-cyan-600 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {aiAnalysisLoading ? 'Analizando con Gemini…' : 'Analizar con IA'}
+              </button>
+              {aiAnalysisError && (
+                <p className="mt-2 rounded-lg border border-red-900 bg-red-950/60 p-2 text-xs text-red-200" role="alert">
+                  {aiAnalysisError}
+                </p>
+              )}
+              {aiRecommendation && (
+                <div className="mt-3 rounded-lg border border-slate-700 bg-slate-950/80 p-3 text-slate-200" aria-live="polite">
+                  <p className="text-[10px] font-black uppercase tracking-wider text-cyan-300">Recomendación de Gemini</p>
+                  <p className="mt-1 text-sm font-extrabold text-white">{aiRecommendation.accion.replace(/_/g, ' ')}</p>
+                  <div className="mt-2 space-y-1 text-xs">
+                    <p className="flex justify-between gap-2">
+                      <span>Compra · primera hoja</span>
+                      <strong className="font-mono">S/ {price(aiRecommendation.precio_compra_sugerido)}</strong>
+                    </p>
+                    <p className="flex justify-between gap-2">
+                      <span>Venta · primera hoja</span>
+                      <strong className="font-mono">S/ {price(aiRecommendation.precio_venta_sugerido)}</strong>
+                    </p>
+                    <p className="flex justify-between gap-2">
+                      <span>Posición estimada</span>
+                      <strong>Compra #{aiRecommendation.posicion_estimada_compra} · Venta #{aiRecommendation.posicion_estimada_venta}</strong>
+                    </p>
+                    <p className="flex justify-between gap-2 border-t border-slate-800 pt-1.5">
+                      <span>Neto · vuelta S/ {money(aiRecommendation.capital_vuelta)}</span>
+                      <strong>S/ {money(aiRecommendation.ganancia_neta_vuelta)}</strong>
+                    </p>
+                  </div>
+                  <p className="mt-2 text-xs leading-relaxed text-slate-300">{aiRecommendation.razon}</p>
+                </div>
+              )}
             </aside>
           </div>
         </section>
