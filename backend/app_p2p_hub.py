@@ -1516,7 +1516,7 @@ async def analyze_p2p_with_gemini(request: P2PAnalysisRequest):
         async with client.aio as async_client:
             interaction = await asyncio.wait_for(
                 async_client.interactions.create(
-                    model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
+                    model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
                     system_instruction=system_instruction,
                     input=json.dumps(analysis_context, ensure_ascii=False),
                     response_format={
