@@ -18,7 +18,7 @@ from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlencode
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import List, Optional, Dict
 from datetime import datetime, timezone
 from dotenv import load_dotenv
@@ -175,6 +175,12 @@ class ProtectedAdsRequest(BaseModel):
     VENTA: Optional[float] = None
 
 
+class SmallOrderScanRequest(BaseModel):
+    amount: Decimal = Field(default=Decimal("50"), ge=30, le=50000)
+    pay_types: List[str] = Field(default_factory=list)
+    include_unverified: bool = True
+
+
 # Lógica del Escáner de Binance
 BINANCE_P2P_URL = "https://p2p.binance.com/bapi/c2c/v2/friendly/c2c/adv/search"
 BINANCE_C2C_HISTORY_URL = "https://api.binance.com/sapi/v1/c2c/orderMatch/listUserOrderHistory"
@@ -182,6 +188,10 @@ PEN_STABLECOIN_PRICE_MIN = Decimal("3.30")
 PEN_STABLECOIN_PRICE_MAX = Decimal("3.70")
 PEN_RADAR_PRICE_MIN = Decimal("3.40")
 PEN_RADAR_PRICE_MAX = Decimal("3.55")
+MAKER_FEE_PCT = Decimal("0.50")
+SMALL_ORDER_SCAN_CACHE_SECONDS = 15
+small_order_scan_cache = {}
+small_order_scan_locks = {}
 BINANCE_PAY_TYPES = {
     "BancoDeCredito": ["BancoDeCredito", "BCP"],
     "Interbank": ["Interbank"],
@@ -201,6 +211,14 @@ BINANCE_PAY_TYPES = {
 
 def to_decimal(value) -> Decimal:
     return Decimal(str(value or 0))
+
+
+def net_margin_per_unit(buy_price: Decimal, sell_price: Decimal, fee_pct: Decimal) -> Decimal:
+    fee_per_side = Decimal(str(fee_pct)) / Decimal("200")
+    return (
+        sell_price * (Decimal("1") - fee_per_side)
+        - buy_price * (Decimal("1") + fee_per_side)
+    )
 
 
 def itf_decimal(amount: Decimal) -> Decimal:
@@ -309,22 +327,32 @@ def advertiser_profile_url(advertiser_no):
     )
 
 
-async def scan_binance_p2p(asset: str = "USDT", fiat: str = "PEN", trade_type: str = "BUY", pay_types: List[str] = []):
+async def scan_binance_p2p(
+    asset: str = "USDT",
+    fiat: str = "PEN",
+    trade_type: str = "BUY",
+    pay_types: Optional[List[str]] = None,
+    countries: Optional[List[str]] = None,
+    trans_amount: Optional[float] = None,
+    publisher_type=None,
+):
     payload = {
         "fiat": fiat,
         "page": 1,
         "rows": 20,
         "tradeType": trade_type,
         "asset": asset,
-        "countries": [],
+        "countries": countries or [],
         "proMerchantAds": False,
         "shieldMerchantAds": False,
         "filterType": "all",
         "periods": [],
         "additionalKycVerifyFilter": 0,
-        "publisherType": None,
-        "payTypes": pay_types,
+        "publisherType": publisher_type,
+        "payTypes": pay_types or [],
     }
+    if trans_amount is not None:
+        payload["transAmount"] = trans_amount
 
     headers = {
         "Origin": "https://p2p.binance.com",
@@ -375,6 +403,9 @@ async def scan_binance_p2p(asset: str = "USDT", fiat: str = "PEN", trade_type: s
                 "price": price,
                 "min_amount": min_amount,
                 "max_amount": float(adv.get("maxSingleTransAmount")),
+                "surplus_amount": float(adv.get("surplusAmount") or 0),
+                "time_limit_min": adv.get("payTimeLimit"),
+                "status": "ACTIVO",
                 "payment_methods": methods,
                 "completed_orders": parse_completed_order_count(advertiser),
                 "itf_estimado": calcular_itf(min_amount)
@@ -426,7 +457,8 @@ async def monitor_market():
                         f"Spread neto: {signal['spread_neto_pct']:.3f}%\n"
                         f"Compra {signal['buy_bank']} a S/ {signal['buy_price']:.3f} · "
                         f"Venta {signal['sell_bank']} a S/ {signal['sell_price']:.3f}\n"
-                        f"Ganancia estimada por S/ 2,500: S/ {signal['ganancia_2500']:.2f}"
+                        f"Ganancia estimada por S/ {signal['capital_vuelta']:.2f}: "
+                        f"S/ {signal['ganancia_vuelta']:.2f}"
                     ),
                 )
 
@@ -560,8 +592,8 @@ def ad_bank_name(ad):
 async def evaluar_tienda_pasiva(
     asset,
     min_amount,
-    fee_pct=0.33,
-    min_order_amount=300,
+    fee_pct=MAKER_FEE_PCT,
+    min_order_amount=30,
     books=None,
 ):
     lock = passive_store_locks.setdefault(asset, asyncio.Lock())
@@ -578,13 +610,14 @@ async def evaluar_tienda_pasiva(
 async def _evaluar_tienda_pasiva(
     asset,
     min_amount,
-    fee_pct=0.33,
-    min_order_amount=300,
+    fee_pct=MAKER_FEE_PCT,
+    min_order_amount=30,
     books=None,
 ):
     trade_amount = Decimal(str(min_amount))
     minimum_ad_amount = Decimal(str(min_order_amount))
-    cached_entry = passive_store_cache.get(asset)
+    cache_key = (asset, str(trade_amount), str(fee_pct), str(minimum_ad_amount))
+    cached_entry = passive_store_cache.get(cache_key)
     cache_age = (
         time.monotonic() - cached_entry["saved_at"]
         if cached_entry else None
@@ -619,7 +652,7 @@ async def _evaluar_tienda_pasiva(
         "sell_perfil_url": None,
         "buy_position": None,
         "spread_net": None,
-        "net_profit_2500": None,
+        "net_profit_vuelta": None,
         "error": "Sin liquidez en PEN",
     }
     if trade_amount <= 0:
@@ -684,12 +717,11 @@ async def _evaluar_tienda_pasiva(
             or not PEN_STABLECOIN_PRICE_MIN <= buy_price <= PEN_STABLECOIN_PRICE_MAX
         ):
             return empty_store
-        fee_rate = Decimal(str(fee_pct)) / Decimal("100")
         spread_net = (
             (sell_price - buy_price) / buy_price * Decimal("100")
         ) - Decimal(str(fee_pct))
-        profit = Decimal("2500") * (
-            (sell_price - buy_price) / buy_price - fee_rate
+        profit = trade_amount / buy_price * net_margin_per_unit(
+            buy_price, sell_price, fee_pct
         )
         result = {
             "asset": asset,
@@ -712,12 +744,12 @@ async def _evaluar_tienda_pasiva(
             ),
             "buy_position": None,
             "spread_net": float(spread_net),
-            "net_profit_2500": float(profit.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),
+            "net_profit_vuelta": float(profit.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),
             "error": None,
             "cached": False,
             "stale": False,
         }
-        passive_store_cache[asset] = {
+        passive_store_cache[cache_key] = {
             "saved_at": time.monotonic(),
             "store": result,
         }
@@ -740,7 +772,6 @@ async def _evaluar_tienda_pasiva(
     sell_price = Decimal(str(sell_ad["price"]))
     if not PEN_STABLECOIN_PRICE_MIN <= sell_price <= PEN_STABLECOIN_PRICE_MAX:
         return empty_store
-    fee_rate = Decimal(str(fee_pct)) / Decimal("100")
     purchase_candidates = []
     for position in buy_positions:
         buy_price = Decimal(str(buy_book[position - 1]["price"]))
@@ -755,8 +786,8 @@ async def _evaluar_tienda_pasiva(
         purchase_candidates,
         key=lambda candidate: candidate[0],
     )
-    profit = Decimal("2500") * (
-        (sell_price - buy_price) / buy_price - fee_rate
+    profit = trade_amount / buy_price * net_margin_per_unit(
+        buy_price, sell_price, fee_pct
     )
     result = {
         "asset": asset,
@@ -783,13 +814,13 @@ async def _evaluar_tienda_pasiva(
         ),
         "buy_position": position,
         "spread_net": float(spread_net),
-        "net_profit_2500": float(profit.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),
+        "net_profit_vuelta": float(profit.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),
         "error": None,
         "cached": False,
         "stale": False,
     }
     if asset != "USDT":
-        passive_store_cache[asset] = {
+        passive_store_cache[cache_key] = {
             "saved_at": time.monotonic(),
             "store": result,
         }
@@ -843,14 +874,22 @@ async def get_scan(trade_type: str = "BUY", asset: str = "USDT", banco: Optional
 
 @app.get("/radar/senal-automatica")
 @app.get("/api/radar")
-async def radar_senal_automatica(min_yape: float = 100.0, min_bancos: float = 1000.0):
+async def radar_senal_automatica(
+    min_yape: float = 100.0,
+    min_bancos: float = 1000.0,
+    capital_vuelta: float = 300.0,
+):
+    capital = Decimal(str(capital_vuelta))
+    fee_percent = MAKER_FEE_PCT
+    if not capital.is_finite() or capital <= 0:
+        raise HTTPException(status_code=422, detail="El capital de vuelta debe ser mayor que cero")
     binance_banks = {
         "BCP": "BancoDeCredito",
         "Interbank": "Interbank",
         "BBVA": "BBVAPeru",
         "Yape": "Yape",
     }
-    costs_rate = Decimal("0.0033")
+    costs_rate = fee_percent / Decimal("100")
     mill = Decimal("0.001")
     min_yape_amount = Decimal(str(min_yape))
     min_bank_amount = Decimal(str(min_bancos))
@@ -933,13 +972,17 @@ async def radar_senal_automatica(min_yape: float = 100.0, min_bancos: float = 10
             (maker_sell["precio"] - maker_buy["precio"])
             / maker_buy["precio"]
             * Decimal("100")
-        ) - Decimal("0.33")
+        ) - fee_percent
         return maker_buy, maker_sell, spread_net_pct
 
     usdt_task, usdc_store, fdusd_store = await asyncio.gather(
         scan_asset("USDT"),
-        evaluar_tienda_pasiva("USDC", Decimal("2500"), min_order_amount=300),
-        evaluar_tienda_pasiva("FDUSD", Decimal("2500"), min_order_amount=200),
+        evaluar_tienda_pasiva(
+            "USDC", capital, fee_pct=fee_percent, min_order_amount=capital
+        ),
+        evaluar_tienda_pasiva(
+            "FDUSD", capital, fee_pct=fee_percent, min_order_amount=capital
+        ),
         return_exceptions=True,
     )
     if isinstance(usdt_task, Exception):
@@ -956,8 +999,9 @@ async def radar_senal_automatica(min_yape: float = 100.0, min_bancos: float = 10
         fdusd_store = {"asset": "FDUSD", "available": False, "error": str(fdusd_store)}
     usdt_passive_store = await evaluar_tienda_pasiva(
         "USDT",
-        Decimal("2500"),
-        min_order_amount=300,
+        capital,
+        fee_pct=fee_percent,
+        min_order_amount=capital,
         books=usdt_books,
     )
 
@@ -966,8 +1010,9 @@ async def radar_senal_automatica(min_yape: float = 100.0, min_bancos: float = 10
         try:
             third_store = await evaluar_tienda_pasiva(
                 "DAI",
-                Decimal("2500"),
-                min_order_amount=200,
+                capital,
+                fee_pct=fee_percent,
+                min_order_amount=capital,
             )
         except Exception as exc:
             logger.warning("No se pudo evaluar la tienda DAI: %s", exc)
@@ -989,8 +1034,8 @@ async def radar_senal_automatica(min_yape: float = 100.0, min_bancos: float = 10
     candidates = []
     if direct_prices is not None:
         direct_buy, direct_sell, direct_spread = direct_prices
-        direct_profit_2500 = Decimal("2500") * (
-            (direct_sell["precio"] - direct_buy["precio"]) / direct_buy["precio"] - costs_rate
+        direct_profit_vuelta = capital / direct_buy["precio"] * net_margin_per_unit(
+            direct_buy["precio"], direct_sell["precio"], fee_percent
         )
         candidates.append({
             "asset": "USDT",
@@ -1016,7 +1061,7 @@ async def radar_senal_automatica(min_yape: float = 100.0, min_bancos: float = 10
                 direct_sell["ad"].get("advertiserNo")
             ),
             "spread_net": direct_spread,
-            "profit_2500": direct_profit_2500,
+            "profit_vuelta": direct_profit_vuelta,
         })
 
     passive_stores = {
@@ -1057,7 +1102,7 @@ async def radar_senal_automatica(min_yape: float = 100.0, min_bancos: float = 10
                 "sell_binance_url": store.get("sell_binance_url"),
                 "sell_perfil_url": store.get("sell_perfil_url"),
                 "spread_net": Decimal(str(store["spread_net"])),
-                "profit_2500": Decimal(str(store["net_profit_2500"])),
+                "profit_vuelta": Decimal(str(store["net_profit_vuelta"])),
             })
 
     winner = max(candidates, key=lambda candidate: candidate["spread_net"]) if candidates else None
@@ -1080,14 +1125,16 @@ async def radar_senal_automatica(min_yape: float = 100.0, min_bancos: float = 10
             "sell_binance_url": None,
             "sell_perfil_url": None,
             "spread_net": Decimal("0"),
-            "profit_2500": Decimal("0"),
+            "profit_vuelta": Decimal("0"),
         }
 
     open_lot = get_last_open_buy()
     base_price = winner["buy_price"]
-    floor_price = base_price * (Decimal("1") + costs_rate)
-    profit_2500 = winner["profit_2500"]
-    profit_5000 = profit_2500 * Decimal("2")
+    fee_per_side = costs_rate / Decimal("2")
+    floor_price = base_price * (
+        (Decimal("1") + fee_per_side) / (Decimal("1") - fee_per_side)
+    )
+    profit_vuelta = winner["profit_vuelta"]
 
     return {
         "signal": signal,
@@ -1112,14 +1159,12 @@ async def radar_senal_automatica(min_yape: float = 100.0, min_bancos: float = 10
         "sell_advertiserNo": winner.get("sell_advertiserNo"),
         "sell_binance_url": winner.get("sell_binance_url"),
         "sell_perfil_url": winner.get("sell_perfil_url"),
-        "ganancia_2500": float(profit_2500.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),
-        "ganancia_5000": float(profit_5000.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),
+        "capital_vuelta": float(capital),
+        "ganancia_vuelta": float(profit_vuelta.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),
         "banco_compra_optimo": winner["buy_bank"],
         "precio_compra_sugerido": float(winner["buy_price"]),
         "banco_venta_optimo": winner["sell_bank"],
         "precio_venta_sugerido": float(winner["sell_price"]),
-        "ganancia_neta_por_2500": float(profit_2500.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),
-        "ganancia_neta_por_5000": float(profit_5000.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),
         "lote_abierto": bool(open_lot),
         "costo_base_usdt": float(base_price),
         "piso_minimo_venta": float(floor_price),
@@ -1127,10 +1172,115 @@ async def radar_senal_automatica(min_yape: float = 100.0, min_bancos: float = 10
         "mejor_par_spread_pct": float(winner["spread_net"]),
         "tienda_pasiva_compra": passive_stores["usdt"].get("buy_price"),
         "tienda_pasiva_venta_yape": passive_stores["usdt"].get("sell_price"),
-        "ganancia_pasiva_2500": passive_stores["usdt"].get("net_profit_2500"),
+        "ganancia_pasiva_vuelta": passive_stores["usdt"].get("net_profit_vuelta"),
         "passive_stores": passive_stores,
         "actualizado_en": datetime.now(timezone.utc).isoformat(),
     }
+
+
+SMALL_ORDER_PAYMENT_TYPES = {"Yape", "Interbank", "CreditBankofPeru"}
+
+
+@app.post("/api/binance/escaneo-pequeno")
+async def scan_small_binance_orders(request: SmallOrderScanRequest):
+    if any(payment not in SMALL_ORDER_PAYMENT_TYPES for payment in request.pay_types):
+        raise HTTPException(status_code=422, detail="Método de pago no válido")
+
+    cache_key = (
+        str(request.amount.normalize()),
+        tuple(sorted(set(request.pay_types))),
+        request.include_unverified,
+    )
+    lock = small_order_scan_locks.setdefault(cache_key, asyncio.Lock())
+    async with lock:
+        cached = small_order_scan_cache.get(cache_key)
+        age = time.monotonic() - cached["saved_at"] if cached else None
+        if cached and age < SMALL_ORDER_SCAN_CACHE_SECONDS:
+            return {
+                **cached["result"],
+                "cached": True,
+                "cache_age_seconds": round(age, 1),
+            }
+
+        publisher_type = None if request.include_unverified else "merchant"
+        responses = await asyncio.gather(
+            *(
+                scan_binance_p2p(
+                    asset="USDT",
+                    fiat="PEN",
+                    trade_type=trade_type,
+                    pay_types=request.pay_types,
+                    countries=["PE"],
+                    trans_amount=float(request.amount),
+                    publisher_type=publisher_type,
+                )
+                for trade_type in ("SELL", "BUY")
+            ),
+            return_exceptions=True,
+        )
+        failed_responses = [response for response in responses if isinstance(response, Exception)]
+        if failed_responses:
+            if cached:
+                logger.warning(
+                    "Se usa el último escaneo pequeño guardado por error de Binance: %s",
+                    failed_responses[0],
+                )
+                return {
+                    **cached["result"],
+                    "cached": True,
+                    "stale": True,
+                    "cache_age_seconds": round(age, 1),
+                }
+            failure = failed_responses[0]
+            if isinstance(failure, HTTPException):
+                raise failure
+            logger.error(
+                "Error inesperado en el escáner Binance P2P de montos pequeños",
+                exc_info=(type(failure), failure, failure.__traceback__),
+            )
+            raise HTTPException(
+                status_code=502,
+                detail="No se pudo consultar el libro de Binance P2P",
+            ) from failure
+
+        eligible_books = {}
+        for trade_type, ads in zip(("SELL", "BUY"), responses):
+            eligible = [
+                {
+                    **ad,
+                    "available_pen": ad["surplus_amount"] * ad["price"],
+                    "is_mine": str(ad.get("advertiser_name") or "").casefold() == "moneygramp",
+                }
+                for ad in ads
+                if Decimal(str(ad["min_amount"])) <= request.amount
+                and Decimal(str(ad["max_amount"])) >= request.amount
+            ]
+            eligible_books[trade_type] = sorted(
+                eligible,
+                key=lambda ad: Decimal(str(ad["price"])),
+                reverse=trade_type == "BUY",
+            )
+
+        result = {
+            "amount": float(request.amount),
+            "pay_types": request.pay_types,
+            "include_unverified": request.include_unverified,
+            "books": eligible_books,
+            "best_buy_price": (
+                eligible_books["SELL"][0]["price"] if eligible_books["SELL"] else None
+            ),
+            "best_sell_price": (
+                eligible_books["BUY"][0]["price"] if eligible_books["BUY"] else None
+            ),
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "cached": False,
+            "stale": False,
+        }
+        small_order_scan_cache[cache_key] = {
+            "saved_at": time.monotonic(),
+            "result": result,
+        }
+        return result
 
 
 @app.post("/binance/sincronizar")

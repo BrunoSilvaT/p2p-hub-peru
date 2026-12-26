@@ -131,6 +131,18 @@ const DashboardP2P = () => {
     const saved = readRadarFilters();
     return { min_yape: String(saved.min_yape), min_bancos: String(saved.min_bancos) };
   });
+  const [capitalVuelta, setCapitalVuelta] = useState('300');
+  const [smallOrderAmount, setSmallOrderAmount] = useState('50');
+  const [smallOrderPayTypes, setSmallOrderPayTypes] = useState([
+    'Yape',
+    'Interbank',
+    'CreditBankofPeru',
+  ]);
+  const [includeUnverified, setIncludeUnverified] = useState(true);
+  const [smallOrderSide, setSmallOrderSide] = useState('SELL');
+  const [smallOrderScan, setSmallOrderScan] = useState(null);
+  const [smallOrderScanError, setSmallOrderScanError] = useState('');
+  const [smallOrderScanLoading, setSmallOrderScanLoading] = useState(false);
   const audioContextRef = useRef(null);
   const soundEnabledRef = useRef(false);
   const previousSignalRef = useRef(false);
@@ -190,7 +202,7 @@ const DashboardP2P = () => {
     if (signal.senal === 'OPERAR MAKER') {
       try {
         new Notification('Radar P2P: OPERAR MAKER', {
-          body: `Compra ${signal.compra_banco} a S/ ${price(signal.compra_precio)} · venta ${signal.venta_banco} a S/ ${price(signal.venta_precio)} · neto S/ ${money(signal.ganancia_2500)} por S/ 2,500`,
+          body: `Compra ${signal.compra_banco} a S/ ${price(signal.compra_precio)} · venta ${signal.venta_banco} a S/ ${price(signal.venta_precio)} · neto S/ ${money(signal.ganancia_vuelta)} por S/ ${money(signal.capital_vuelta)}`,
         });
       } catch {
         setAudioMessage('No se pudo mostrar la notificación de escritorio.');
@@ -201,10 +213,10 @@ const DashboardP2P = () => {
     const isBuy = signal.senal === 'COMPRAR AHORA';
     const bank = isBuy ? signal.compra_banco : signal.venta_banco;
     const suggestedPrice = isBuy ? signal.compra_precio : signal.venta_precio;
-    const profit = signal.ganancia_2500;
+    const profit = signal.ganancia_vuelta;
     try {
       new Notification(`Radar P2P: ${signal.senal}`, {
-        body: `${bank} · S/ ${price(suggestedPrice)} · Ganancia neta estimada S/ ${money(profit)} por S/ 2,500`,
+        body: `${bank} · S/ ${price(suggestedPrice)} · Ganancia neta estimada S/ ${money(profit)} por S/ ${money(signal.capital_vuelta)}`,
       });
     } catch {
       setAudioMessage('No se pudo mostrar la notificación de escritorio.');
@@ -294,6 +306,8 @@ const DashboardP2P = () => {
   useEffect(() => {
     let active = true;
     let controller;
+    const capital = Number(capitalVuelta);
+    if (!Number.isFinite(capital) || capital <= 0) return undefined;
 
     const refreshRadar = async () => {
       controller?.abort();
@@ -302,6 +316,7 @@ const DashboardP2P = () => {
         const query = new URLSearchParams({
           min_yape: String(radarFiltersRef.current.min_yape),
           min_bancos: String(radarFiltersRef.current.min_bancos),
+          capital_vuelta: String(capital),
         });
         const result = await requestJson(`${API_URL}/radar/senal-automatica?${query}`, {
           signal: controller.signal,
@@ -347,7 +362,51 @@ const DashboardP2P = () => {
       controller?.abort();
       window.clearInterval(timer);
     };
-  }, []);
+  }, [capitalVuelta]);
+
+  useEffect(() => {
+    const amount = Number(smallOrderAmount);
+    if (!Number.isFinite(amount) || amount < 30 || amount > 50000) return undefined;
+
+    let active = true;
+    let controller;
+    let timer;
+    const refreshSmallOrderScan = async () => {
+      controller = new AbortController();
+      setSmallOrderScanLoading(true);
+      try {
+        const result = await requestJson(`${API_URL}/api/binance/escaneo-pequeno`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            amount,
+            pay_types: smallOrderPayTypes,
+            include_unverified: includeUnverified,
+          }),
+          signal: controller.signal,
+        });
+        if (active) {
+          setSmallOrderScan(result);
+          setSmallOrderScanError('');
+        }
+      } catch (error) {
+        if (active && error.name !== 'AbortError') setSmallOrderScanError(error.message);
+      } finally {
+        if (active) {
+          setSmallOrderScanLoading(false);
+          timer = window.setTimeout(refreshSmallOrderScan, 15000);
+        }
+      }
+    };
+
+    const initialRequest = window.setTimeout(refreshSmallOrderScan, 250);
+    return () => {
+      active = false;
+      controller?.abort();
+      window.clearTimeout(initialRequest);
+      window.clearTimeout(timer);
+    };
+  }, [smallOrderAmount, smallOrderPayTypes, includeUnverified]);
 
   useEffect(() => {
     let active = true;
@@ -486,6 +545,48 @@ const DashboardP2P = () => {
       label: `TIENDA PASIVA ${passiveStores.third?.asset || 'FDUSD / DAI'}`,
     },
   ];
+  const smallOrderBuyPrice = smallOrderScan?.best_buy_price ?? null;
+  const smallOrderSellPrice = smallOrderScan?.best_sell_price ?? null;
+  const hasSmallOrderMarket = Number(smallOrderBuyPrice) > 0 && Number(smallOrderSellPrice) > 0;
+  const smallOrderGrossPerUsdt = hasSmallOrderMarket
+    ? Number(smallOrderSellPrice) - Number(smallOrderBuyPrice)
+    : null;
+  const smallOrderNetPerUsdt = hasSmallOrderMarket
+    ? smallOrderGrossPerUsdt
+      - (Number(smallOrderBuyPrice) + Number(smallOrderSellPrice)) * 0.0025
+    : null;
+  const smallOrderGrossSpreadPct = hasSmallOrderMarket
+    ? (smallOrderGrossPerUsdt / Number(smallOrderBuyPrice)) * 100
+    : null;
+  const smallOrderNetSpreadPct = smallOrderGrossSpreadPct === null
+    ? null
+    : smallOrderGrossSpreadPct - 0.5;
+  const smallOrderCapital = Number(capitalVuelta);
+  const smallOrderNetProfit = hasSmallOrderMarket
+    && Number.isFinite(smallOrderCapital)
+    && smallOrderCapital > 0
+    ? (smallOrderCapital / Number(smallOrderBuyPrice)) * smallOrderNetPerUsdt
+    : null;
+  const convenienceStatus = !hasSmallOrderMarket
+    ? {
+      label: 'ESPERANDO PRECIOS',
+      className: 'border-slate-700 bg-slate-900 text-slate-300',
+    }
+    : smallOrderNetPerUsdt >= 0.03
+      ? {
+        label: 'OPERACIÓN CONVENIENTE',
+        className: 'border-green-700 bg-green-950/50 text-green-300',
+      }
+      : smallOrderNetPerUsdt >= 0.018
+        ? {
+          label: 'MARGEN AJUSTADO',
+          className: 'border-amber-700 bg-amber-950/40 text-amber-300',
+        }
+        : {
+          label: 'NO CONVIENE - PÉRDIDA',
+          className: 'border-red-800 bg-red-950/40 text-red-300',
+        };
+  const smallOrderAds = smallOrderScan?.books?.[smallOrderSide] || [];
   const bestAlertCard = (
     <article className={`flex min-h-36 min-w-0 flex-col justify-center rounded-xl border p-4 ${bestAlert?.exceeds_threshold ? 'border-green-700/70 bg-green-950/30' : 'border-amber-800/70 bg-slate-950/70'}`} aria-live="polite">
       <p className="text-xs font-bold uppercase tracking-wider text-amber-300">Alerta de los 3</p>
@@ -601,7 +702,20 @@ const DashboardP2P = () => {
             <div>
               <h2 className="text-lg font-bold sm:text-xl">Radar Automático de Cuándo Comprar y Vender</h2>
               <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1">
-                <p className="text-xs text-slate-400">Filtros por canal configurables · señal cada 15 s · costos 0.33%</p>
+                <p className="text-xs text-slate-400">Filtros por canal · refresco cada 15 s · comisión Maker total 0.50%</p>
+                <label className="flex items-center gap-1 text-[11px] text-slate-300">
+                  Vuelta: S/
+                  <input
+                    type="number"
+                    min="30"
+                    step="10"
+                    value={capitalVuelta}
+                    onChange={event => setCapitalVuelta(event.target.value)}
+                    aria-label="Capital de vuelta simulada"
+                    style={{ width: '72px' }}
+                    className="rounded border border-slate-700 bg-slate-950 px-1 py-1 text-xs text-white"
+                  />
+                </label>
                 <label className="flex items-center gap-1 text-[11px] text-slate-300">
                   Mín. Yape: S/
                   <input
@@ -768,11 +882,11 @@ const DashboardP2P = () => {
                               </div>
                             </>
                           ) : (
-                            <p className="mt-3 text-xs text-slate-400">Sin suficientes anuncios elegibles para una vuelta de S/ 2,500.</p>
+                            <p className="mt-3 text-xs text-slate-400">Sin suficientes anuncios elegibles para una vuelta de S/ {money(capitalVuelta)}.</p>
                           )}
                         </div>
                         <p className="mt-3 text-xs font-bold text-green-300">
-                          Vuelta S/ 2,500: {store?.available ? `S/ ${money(store.net_profit_2500)}` : '—'}
+                          Vuelta S/ {money(capitalVuelta)}: {store?.available ? `S/ ${money(store.net_profit_vuelta)}` : '—'}
                         </p>
                       </article>
                     );
@@ -787,6 +901,207 @@ const DashboardP2P = () => {
               </div>
             </div>
           {copyMessage && <p className="mt-3 text-right text-xs text-green-300" aria-live="polite">{copyMessage}</p>}
+        </section>
+
+        <section className="mb-5 overflow-hidden rounded-2xl border border-cyan-900/70 bg-slate-900/80 shadow-xl">
+          <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-800 px-4 py-4">
+            <div>
+              <h2 className="text-base font-bold text-cyan-200 sm:text-lg">
+                Escáner en Vivo Binance P2P • USDT/PEN (Montos pequeños)
+              </h2>
+              <p className="mt-1 text-xs text-slate-400">
+                Libro actualizado cada 15 s · monto aplicado a la búsqueda de Binance · comisión Maker total 0.50%
+              </p>
+            </div>
+            <p className="text-xs text-slate-400" aria-live="polite">
+              {smallOrderScanLoading
+                ? 'Actualizando…'
+                : smallOrderScan?.updated_at
+                  ? `Actualizado ${new Date(smallOrderScan.updated_at).toLocaleTimeString('es-PE')}${smallOrderScan.stale ? ' · datos anteriores' : smallOrderScan.cached ? ' · caché' : ''}`
+                  : 'Esperando escaneo'}
+            </p>
+          </div>
+
+          <div className="grid gap-4 p-4 xl:grid-cols-[minmax(0,1fr)_300px]">
+            <div className="min-w-0 space-y-4">
+              <div className="flex flex-wrap items-end gap-3">
+                <label className="flex flex-col gap-1 text-xs font-semibold text-slate-300">
+                  Monto a escanear (PEN)
+                  <input
+                    type="number"
+                    min="30"
+                    max="50000"
+                    step="10"
+                    value={smallOrderAmount}
+                    onChange={event => setSmallOrderAmount(event.target.value)}
+                    aria-label="Monto de filtro para el escáner Binance"
+                    className="w-28 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                  />
+                </label>
+                <div className="flex flex-wrap gap-1.5" aria-label="Montos rápidos">
+                  {[30, 50, 100, 300].map(amount => (
+                    <button
+                      key={amount}
+                      type="button"
+                      onClick={() => setSmallOrderAmount(String(amount))}
+                      className={`rounded-lg border px-2.5 py-2 text-xs font-bold ${Number(smallOrderAmount) === amount ? 'border-cyan-600 bg-cyan-950 text-cyan-200' : 'border-slate-700 bg-slate-950 text-slate-300 hover:bg-slate-800'}`}
+                    >
+                      S/ {amount}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="mr-1 text-xs font-semibold text-slate-300">Métodos:</span>
+                {[
+                  ['Yape', 'Yape'],
+                  ['Interbank', 'Interbank'],
+                  ['CreditBankofPeru', 'BCP'],
+                ].map(([payment, label]) => {
+                  const selected = smallOrderPayTypes.includes(payment);
+                  return (
+                    <button
+                      key={payment}
+                      type="button"
+                      aria-pressed={selected}
+                      onClick={() => setSmallOrderPayTypes(current => (
+                        selected
+                          ? current.filter(item => item !== payment)
+                          : [...current, payment]
+                      ))}
+                      className={`rounded-full border px-3 py-1.5 text-xs font-bold ${selected ? 'border-cyan-700 bg-cyan-950/70 text-cyan-200' : 'border-slate-700 bg-slate-950 text-slate-400'}`}
+                    >
+                      {label}: {selected ? 'ON' : 'OFF'}
+                    </button>
+                  );
+                })}
+                <button
+                  type="button"
+                  aria-pressed={includeUnverified}
+                  onClick={() => setIncludeUnverified(value => !value)}
+                  className={`rounded-full border px-3 py-1.5 text-xs font-bold ${includeUnverified ? 'border-green-700 bg-green-950/50 text-green-300' : 'border-slate-700 bg-slate-950 text-slate-400'}`}
+                >
+                  Incluir No Verificados: {includeUnverified ? 'ON' : 'OFF'}
+                </button>
+              </div>
+
+              <div className="flex flex-wrap gap-2 border-b border-slate-800 pb-3">
+                {[
+                  ['SELL', 'Competencia Compra (SELL)'],
+                  ['BUY', 'Competencia Venta (BUY)'],
+                ].map(([side, label]) => (
+                  <button
+                    key={side}
+                    type="button"
+                    aria-pressed={smallOrderSide === side}
+                    onClick={() => setSmallOrderSide(side)}
+                    className={`rounded-lg px-3 py-2 text-xs font-bold ${smallOrderSide === side ? 'bg-yellow-400 text-slate-950' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+
+              {Number(smallOrderAmount) < 30 || Number(smallOrderAmount) > 50000 ? (
+                <p className="rounded-lg border border-amber-800 bg-amber-950/40 p-3 text-xs text-amber-200" role="alert">
+                  El monto debe estar entre S/ 30 y S/ 50,000.
+                </p>
+              ) : null}
+              {smallOrderScanError && (
+                <p className="rounded-lg border border-red-900 bg-red-950/50 p-3 text-xs text-red-200" role="alert">
+                  {smallOrderScanError}
+                </p>
+              )}
+              {smallOrderPayTypes.length === 0 && (
+                <p className="text-xs text-amber-300">Sin métodos seleccionados: Binance buscará todos los métodos de pago.</p>
+              )}
+
+              <div className="overflow-x-auto rounded-lg border border-slate-800">
+                <table className="min-w-[850px] w-full text-left text-xs">
+                  <thead className="bg-slate-800/80 text-slate-300">
+                    <tr>
+                      <th className="px-3 py-2.5">Posición (#)</th>
+                      <th className="px-3 py-2.5">Anunciante</th>
+                      <th className="px-3 py-2.5">Precio (PEN)</th>
+                      <th className="px-3 py-2.5">Disponible / Límites (PEN)</th>
+                      <th className="px-3 py-2.5">Métodos de Pago</th>
+                      <th className="px-3 py-2.5">Tiempo</th>
+                      <th className="px-3 py-2.5">Estado</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {smallOrderAds.map((ad, index) => (
+                      <tr
+                        key={ad.advNo || `${ad.advertiser_name}-${index}`}
+                        className={`border-t border-slate-800 ${ad.is_mine ? 'bg-green-950/70 text-green-100' : 'text-slate-300'}`}
+                      >
+                        <td className="px-3 py-2.5 font-mono">{index + 1}</td>
+                        <td className="px-3 py-2.5 font-semibold">
+                          {ad.advertiser_name || 'Anunciante'}
+                          {ad.is_mine && (
+                            <span className="ml-2 inline-flex rounded-full border border-green-600 bg-green-900/70 px-2 py-0.5 text-[10px] font-black text-green-200">
+                              TÚ • Pos. #{index + 1} • ACTIVO
+                            </span>
+                          )}
+                        </td>
+                        <td className="whitespace-nowrap px-3 py-2.5 font-mono font-bold">{price(ad.price)}</td>
+                        <td className="whitespace-nowrap px-3 py-2.5">
+                          S/ {money(ad.available_pen)} · S/ {money(ad.min_amount)}–{money(ad.max_amount)}
+                        </td>
+                        <td className="px-3 py-2.5">{ad.payment_methods?.join(', ') || '—'}</td>
+                        <td className="whitespace-nowrap px-3 py-2.5">
+                          {ad.time_limit_min ? `${ad.time_limit_min} min` : '—'}
+                        </td>
+                        <td className="px-3 py-2.5 font-bold text-green-300">{ad.status || 'ACTIVO'}</td>
+                      </tr>
+                    ))}
+                    {smallOrderAds.length === 0 && (
+                      <tr>
+                        <td colSpan="7" className="px-3 py-8 text-center text-slate-500">
+                          {smallOrderScanLoading ? 'Consultando el libro de Binance…' : 'Sin anuncios elegibles para este monto y filtro.'}
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <aside className={`h-fit rounded-xl border p-4 ${convenienceStatus.className}`}>
+              <p className="text-[11px] font-black uppercase tracking-widest opacity-80">Semáforo de Conveniencia</p>
+              <p className="mt-2 text-lg font-black leading-tight">{convenienceStatus.label}</p>
+              <div className="mt-4 space-y-2 text-xs">
+                <p className="flex justify-between gap-2">
+                  <span>Mejor compra</span>
+                  <strong className="font-mono">{hasSmallOrderMarket ? `S/ ${price(smallOrderBuyPrice)}` : '—'}</strong>
+                </p>
+                <p className="flex justify-between gap-2">
+                  <span>Mejor venta</span>
+                  <strong className="font-mono">{hasSmallOrderMarket ? `S/ ${price(smallOrderSellPrice)}` : '—'}</strong>
+                </p>
+                <p className="flex justify-between gap-2">
+                  <span>Spread bruto</span>
+                  <strong>{smallOrderGrossSpreadPct === null ? '—' : `${smallOrderGrossSpreadPct.toFixed(3)}%`}</strong>
+                </p>
+                <p className="flex justify-between gap-2">
+                  <span>Spread neto (−0.50%)</span>
+                  <strong>{smallOrderNetSpreadPct === null ? '—' : `${smallOrderNetSpreadPct.toFixed(3)}%`}</strong>
+                </p>
+                <p className="flex justify-between gap-2">
+                  <span>Neto estimado / USDT</span>
+                  <strong>{smallOrderNetPerUsdt === null ? '—' : `S/ ${smallOrderNetPerUsdt.toFixed(3)}`}</strong>
+                </p>
+                <p className="flex justify-between gap-2 border-t border-current/20 pt-2">
+                  <span>Ganancia neta · S/ {money(capitalVuelta)}</span>
+                  <strong>{smallOrderNetProfit === null ? '—' : `S/ ${money(smallOrderNetProfit)}`}</strong>
+                </p>
+              </div>
+              <p className="mt-3 text-[10px] opacity-70">
+                Verde: ≥ S/ 0.030/USDT · Amarillo: S/ 0.018–0.029 · Rojo: &lt; S/ 0.018.
+              </p>
+            </aside>
+          </div>
         </section>
 
         <section className="mb-5">
