@@ -1201,14 +1201,28 @@ async def radar_senal_automatica(
     }
 
 
-SMALL_ORDER_PAYMENT_TYPES = {"Yape", "Interbank", "CreditBankofPeru"}
+SMALL_ORDER_PAYMENT_TYPE_MAP = {
+    "Yape": "Yape",
+    "Interbank": "Interbank",
+    "CreditBankofPeru": "CreditBankofPeru",
+    "BancoDeCredito": "CreditBankofPeru",
+}
+SMALL_ORDER_PAYMENT_TYPES = set(SMALL_ORDER_PAYMENT_TYPE_MAP)
 SMALL_ORDER_MAX_PRICE_DEVIATION = Decimal("0.015")
 
 
 def filter_small_order_price_outliers(ads):
     if not ads:
         return []
-    prices = sorted(Decimal(str(ad["price"])) for ad in ads)
+    in_range_ads = [
+        ad for ad in ads
+        if PEN_STABLECOIN_PRICE_MIN
+        <= Decimal(str(ad["price"]))
+        <= PEN_STABLECOIN_PRICE_MAX
+    ]
+    if not in_range_ads:
+        return []
+    prices = sorted(Decimal(str(ad["price"])) for ad in in_range_ads)
     middle = len(prices) // 2
     median = (
         prices[middle]
@@ -1216,9 +1230,9 @@ def filter_small_order_price_outliers(ads):
         else (prices[middle - 1] + prices[middle]) / Decimal("2")
     )
     if median <= 0:
-        return ads
+        return in_range_ads
     return [
-        ad for ad in ads
+        ad for ad in in_range_ads
         if abs(Decimal(str(ad["price"])) - median)
         <= median * SMALL_ORDER_MAX_PRICE_DEVIATION
     ]
@@ -1228,10 +1242,13 @@ def filter_small_order_price_outliers(ads):
 async def scan_small_binance_orders(request: SmallOrderScanRequest):
     if any(payment not in SMALL_ORDER_PAYMENT_TYPES for payment in request.pay_types):
         raise HTTPException(status_code=422, detail="Método de pago no válido")
+    normalized_pay_types = list(dict.fromkeys(
+        SMALL_ORDER_PAYMENT_TYPE_MAP[payment] for payment in request.pay_types
+    ))
 
     cache_key = (
         str(request.amount.normalize()),
-        tuple(sorted(set(request.pay_types))),
+        tuple(sorted(normalized_pay_types)),
         request.include_unverified,
     )
     lock = small_order_scan_locks.setdefault(cache_key, asyncio.Lock())
@@ -1252,8 +1269,8 @@ async def scan_small_binance_orders(request: SmallOrderScanRequest):
                     asset="USDT",
                     fiat="PEN",
                     trade_type=trade_type,
-                    pay_types=request.pay_types,
-                    countries=["PE"],
+                    pay_types=normalized_pay_types,
+                    countries=[],
                     trans_amount=float(request.amount),
                     publisher_type=publisher_type,
                 )
@@ -1308,7 +1325,7 @@ async def scan_small_binance_orders(request: SmallOrderScanRequest):
 
         result = {
             "amount": float(request.amount),
-            "pay_types": request.pay_types,
+            "pay_types": normalized_pay_types,
             "include_unverified": request.include_unverified,
             "books": eligible_books,
             "best_buy_price": (
