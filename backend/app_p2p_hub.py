@@ -21,7 +21,7 @@ from urllib.parse import urlencode
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 from pydantic import BaseModel, Field, ValidationError
 from typing import List, Optional, Dict, Literal
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from dotenv import load_dotenv
 from google import genai
 from google.genai.errors import APIError
@@ -144,6 +144,24 @@ def init_db():
                 precio REAL
             )
         ''')
+        history_id_type = "BIGSERIAL PRIMARY KEY" if conn.is_postgres else "INTEGER PRIMARY KEY AUTOINCREMENT"
+        history_ts_type = "TIMESTAMPTZ NOT NULL" if conn.is_postgres else "TEXT NOT NULL"
+        history_number_type = "DOUBLE PRECISION" if conn.is_postgres else "REAL"
+        conn.execute(f'''
+            CREATE TABLE IF NOT EXISTS p2p_price_history (
+                id {history_id_type},
+                ts {history_ts_type},
+                asset TEXT NOT NULL,
+                amount_pen {history_number_type} NOT NULL,
+                best_buy {history_number_type} NOT NULL,
+                best_sell {history_number_type} NOT NULL,
+                spread_net_pct {history_number_type} NOT NULL
+            )
+        ''')
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_p2p_price_history_asset_amount_ts "
+            "ON p2p_price_history (asset, amount_pen, ts)"
+        )
         for bank in BANCO_CANALES:
             conn.execute(
                 "INSERT INTO saldos_bancos (banco) VALUES (?) ON CONFLICT (banco) DO NOTHING",
@@ -1209,6 +1227,8 @@ SMALL_ORDER_PAYMENT_TYPE_MAP = {
 }
 SMALL_ORDER_PAYMENT_TYPES = set(SMALL_ORDER_PAYMENT_TYPE_MAP)
 SMALL_ORDER_MAX_PRICE_DEVIATION = Decimal("0.015")
+P2P_PRICE_HISTORY_THROTTLE_SECONDS = 60
+LIMA_TIMEZONE = timezone(timedelta(hours=-5))
 
 
 def filter_small_order_price_outliers(ads):
@@ -1236,6 +1256,60 @@ def filter_small_order_price_outliers(ads):
         if abs(Decimal(str(ad["price"])) - median)
         <= median * SMALL_ORDER_MAX_PRICE_DEVIATION
     ]
+
+
+def save_p2p_price_history(scan):
+    best_buy = scan.get("best_buy_price")
+    best_sell = scan.get("best_sell_price")
+    if best_buy is None or best_sell is None:
+        return False
+
+    best_buy_decimal = Decimal(str(best_buy))
+    best_sell_decimal = Decimal(str(best_sell))
+    if best_buy_decimal <= 0 or best_sell_decimal <= 0:
+        return False
+
+    amount_pen = float(scan["amount"])
+    now = datetime.now(timezone.utc)
+    with closing(db_connect()) as conn, conn:
+        latest = conn.execute(
+            """
+            SELECT MAX(ts) AS latest_ts
+            FROM p2p_price_history
+            WHERE asset = ? AND amount_pen = ?
+            """,
+            ("USDT", amount_pen),
+        ).fetchone()
+        latest_ts = latest["latest_ts"] if latest else None
+        if latest_ts:
+            if isinstance(latest_ts, str):
+                latest_ts = datetime.fromisoformat(latest_ts.replace("Z", "+00:00"))
+            if latest_ts.tzinfo is None:
+                latest_ts = latest_ts.replace(tzinfo=timezone.utc)
+            if (now - latest_ts).total_seconds() < P2P_PRICE_HISTORY_THROTTLE_SECONDS:
+                return False
+
+        fee_rate = Decimal("0.0025")
+        net_per_usdt = best_sell_decimal - best_buy_decimal - (
+            best_buy_decimal + best_sell_decimal
+        ) * fee_rate
+        spread_net_pct = net_per_usdt / best_buy_decimal * Decimal("100")
+        conn.execute(
+            """
+            INSERT INTO p2p_price_history
+                (ts, asset, amount_pen, best_buy, best_sell, spread_net_pct)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                now.isoformat(),
+                "USDT",
+                amount_pen,
+                float(best_buy_decimal),
+                float(best_sell_decimal),
+                float(spread_net_pct),
+            ),
+        )
+    return True
 
 
 @app.post("/api/binance/escaneo-pequeno")
@@ -1338,11 +1412,143 @@ async def scan_small_binance_orders(request: SmallOrderScanRequest):
             "cached": False,
             "stale": False,
         }
+        try:
+            save_p2p_price_history(result)
+        except DATABASE_ERRORS as exc:
+            logger.exception("No se pudo guardar el historial de precios USDT/PEN")
+            raise HTTPException(
+                status_code=500,
+                detail="No se pudo guardar el historial de precios USDT/PEN",
+            ) from exc
+
         small_order_scan_cache[cache_key] = {
             "saved_at": time.monotonic(),
             "result": result,
         }
         return result
+
+
+@app.get("/api/p2p/historial-precios")
+async def get_p2p_price_history(
+    horas: float = 24,
+    hoy: bool = False,
+    amount_pen: float = 50,
+):
+    if not 0 < horas <= 168:
+        raise HTTPException(status_code=422, detail="El rango debe estar entre 0 y 168 horas.")
+    if not 0 < amount_pen <= 50000:
+        raise HTTPException(status_code=422, detail="El monto debe ser mayor que 0 y hasta S/ 50,000.")
+
+    now = datetime.now(timezone.utc)
+    if hoy:
+        local_now = now.astimezone(LIMA_TIMEZONE)
+        start_local = local_now.replace(hour=6, minute=0, second=0, microsecond=0)
+        since = start_local.astimezone(timezone.utc)
+    else:
+        since = now - timedelta(hours=horas)
+
+    try:
+        with closing(db_connect()) as conn:
+            rows = conn.execute(
+                """
+                SELECT ts, best_buy, best_sell, spread_net_pct
+                FROM p2p_price_history
+                WHERE asset = ? AND amount_pen = ? AND ts >= ?
+                ORDER BY ts ASC
+                """,
+                ("USDT", amount_pen, since.isoformat()),
+            ).fetchall()
+    except DATABASE_ERRORS as exc:
+        logger.exception("No se pudo consultar el historial de precios USDT/PEN")
+        raise HTTPException(
+            status_code=500,
+            detail="No se pudo consultar el historial de precios USDT/PEN",
+        ) from exc
+
+    points = []
+    for row in rows:
+        timestamp = row["ts"]
+        points.append({
+            "ts": timestamp.isoformat() if isinstance(timestamp, datetime) else str(timestamp),
+            "best_buy": float(row["best_buy"]),
+            "best_sell": float(row["best_sell"]),
+            "spread_net_pct": float(row["spread_net_pct"]),
+        })
+
+    if points:
+        min_buy_point = min(points, key=lambda point: point["best_buy"])
+        max_sell_point = max(points, key=lambda point: point["best_sell"])
+        best_spread_point = max(points, key=lambda point: point["spread_net_pct"])
+        avg_buy = sum(point["best_buy"] for point in points) / len(points)
+        avg_sell = sum(point["best_sell"] for point in points) / len(points)
+        current = points[-1]
+        net_profit_per_300 = current["spread_net_pct"] * 3
+
+        near_buy_minimum = current["best_buy"] <= min_buy_point["best_buy"] * 1.005
+        below_average_buy = current["best_buy"] <= avg_buy
+        near_sell_maximum = current["best_sell"] >= max_sell_point["best_sell"] * 0.995
+        if net_profit_per_300 >= 1:
+            advice_type = "VENDER"
+            advice_title = "¡APROVECHA! Hora de poner tu tienda de VENTA"
+        elif near_buy_minimum or below_average_buy:
+            advice_type = "COMPRAR"
+            advice_title = "¡APROVECHA! Hora de poner tu tienda de COMPRA"
+        elif near_sell_maximum:
+            advice_type = "VENDER"
+            advice_title = "¡APROVECHA! Hora de poner tu tienda de VENTA"
+        else:
+            advice_type = "ESPERAR"
+            advice_title = "Mercado estable — Mantén posición"
+
+        advice_detail = (
+            f"Compra S/ {current['best_buy']:.3f} "
+            f"(mín. S/ {min_buy_point['best_buy']:.3f}, prom. S/ {avg_buy:.3f}); "
+            f"venta S/ {current['best_sell']:.3f} "
+            f"(máx. S/ {max_sell_point['best_sell']:.3f}, prom. S/ {avg_sell:.3f})."
+        )
+        summary = {
+            "min_buy": {
+                "ts": min_buy_point["ts"],
+                "price": min_buy_point["best_buy"],
+            },
+            "max_sell": {
+                "ts": max_sell_point["ts"],
+                "price": max_sell_point["best_sell"],
+            },
+            "avg_buy": avg_buy,
+            "avg_sell": avg_sell,
+            "best_spread": {
+                "ts": best_spread_point["ts"],
+                "spread_net_pct": best_spread_point["spread_net_pct"],
+            },
+        }
+        advice = {
+            "tipo": advice_type,
+            "titulo": advice_title,
+            "detalle": advice_detail,
+        }
+    else:
+        summary = {
+            "min_buy": None,
+            "max_sell": None,
+            "avg_buy": None,
+            "avg_sell": None,
+            "best_spread": None,
+        }
+        advice = {
+            "tipo": "ESPERAR",
+            "titulo": "Esperando historial suficiente",
+            "detalle": "Aún no hay registros USDT/PEN para este monto en el rango seleccionado.",
+        }
+
+    return {
+        "asset": "USDT",
+        "amount_pen": amount_pen,
+        "horas": horas,
+        "puntos": points,
+        "resumen": summary,
+        "aviso_horario": advice,
+    }
 
 
 def _evaluate_top10_p2p_pairs(sell_book, buy_book, capital):

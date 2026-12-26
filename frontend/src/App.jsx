@@ -107,6 +107,100 @@ const price = value => Number(value || 0).toLocaleString('es-PE', {
   maximumFractionDigits: 3,
 });
 
+const formatHistoryTime = timestamp => new Date(timestamp).toLocaleTimeString('es-PE', {
+  timeZone: 'America/Lima',
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+});
+
+const PriceHistoryChart = ({ points }) => {
+  if (!points?.length) {
+    return (
+      <div className="flex min-h-64 items-center justify-center rounded-lg border border-slate-800 bg-slate-950/60 p-4 text-center text-sm text-slate-400">
+        Aún no hay puntos de precio para graficar en este rango.
+      </div>
+    );
+  }
+
+  const width = 760;
+  const height = 300;
+  const padding = { top: 20, right: 24, bottom: 42, left: 60 };
+  const plotWidth = width - padding.left - padding.right;
+  const plotHeight = height - padding.top - padding.bottom;
+  const prices = points.flatMap(point => [point.best_buy, point.best_sell]);
+  const lowestPrice = Math.min(...prices);
+  const highestPrice = Math.max(...prices);
+  const rawRange = highestPrice - lowestPrice || 0.01;
+  const minPrice = lowestPrice - rawRange * 0.12;
+  const maxPrice = highestPrice + rawRange * 0.12;
+  const xFor = index => padding.left
+    + (points.length === 1 ? plotWidth / 2 : (index / (points.length - 1)) * plotWidth);
+  const yFor = value => padding.top
+    + ((maxPrice - value) / (maxPrice - minPrice)) * plotHeight;
+  const makePath = key => points.map((point, index) => (
+    `${index === 0 ? 'M' : 'L'} ${xFor(index).toFixed(1)} ${yFor(point[key]).toFixed(1)}`
+  )).join(' ');
+  const priceTicks = Array.from({ length: 5 }, (_, index) => (
+    maxPrice - (index / 4) * (maxPrice - minPrice)
+  ));
+  const timeIndexes = [...new Set([
+    0,
+    Math.floor((points.length - 1) / 2),
+    points.length - 1,
+  ])];
+
+  return (
+    <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-2 sm:p-4">
+      <div className="mb-2 flex flex-wrap gap-4 text-xs font-semibold">
+        <span className="flex items-center gap-2 text-green-300">
+          <span className="h-0.5 w-4 bg-green-400" /> Compra (SELL)
+        </span>
+        <span className="flex items-center gap-2 text-cyan-300">
+          <span className="h-0.5 w-4 bg-cyan-400" /> Venta (BUY)
+        </span>
+      </div>
+      <svg
+        viewBox={`0 0 ${width} ${height}`}
+        className="h-auto w-full"
+        role="img"
+        aria-label="Historial de precios de compra y venta USDT/PEN"
+      >
+        {priceTicks.map((tick, index) => {
+          const y = padding.top + (index / 4) * plotHeight;
+          return (
+            <g key={index}>
+              <line x1={padding.left} y1={y} x2={width - padding.right} y2={y} stroke="#334155" strokeDasharray="4 5" />
+              <text x={padding.left - 8} y={y + 4} textAnchor="end" fill="#94a3b8" fontSize="11">
+                {price(tick)}
+              </text>
+            </g>
+          );
+        })}
+        <path d={makePath('best_buy')} fill="none" stroke="#4ade80" strokeWidth="2.5" strokeLinejoin="round" strokeLinecap="round" />
+        <path d={makePath('best_sell')} fill="none" stroke="#22d3ee" strokeWidth="2.5" strokeLinejoin="round" strokeLinecap="round" />
+        {points.length > 1 && timeIndexes.map(index => (
+          <text
+            key={index}
+            x={xFor(index)}
+            y={height - 12}
+            textAnchor={index === 0 ? 'start' : index === points.length - 1 ? 'end' : 'middle'}
+            fill="#94a3b8"
+            fontSize="11"
+          >
+            {formatHistoryTime(points[index].ts)}
+          </text>
+        ))}
+        {points.length === 1 && (
+          <text x={xFor(0)} y={height - 12} textAnchor="middle" fill="#94a3b8" fontSize="11">
+            {formatHistoryTime(points[0].ts)}
+          </text>
+        )}
+      </svg>
+    </div>
+  );
+};
+
 const SMALL_ORDER_MAKER_FEE_RATE = 0.0025;
 const SMALL_ORDER_ROUND_CAPITAL = 300;
 
@@ -201,6 +295,11 @@ const DashboardP2P = () => {
   const [smallOrderScan, setSmallOrderScan] = useState(null);
   const [smallOrderScanError, setSmallOrderScanError] = useState('');
   const [smallOrderScanLoading, setSmallOrderScanLoading] = useState(false);
+  const [scannerTab, setScannerTab] = useState('live');
+  const [historyRange, setHistoryRange] = useState('today');
+  const [priceHistory, setPriceHistory] = useState(null);
+  const [priceHistoryLoading, setPriceHistoryLoading] = useState(false);
+  const [priceHistoryError, setPriceHistoryError] = useState('');
   const [aiRecommendation, setAiRecommendation] = useState(null);
   const [aiAnalysisError, setAiAnalysisError] = useState('');
   const [aiAnalysisLoading, setAiAnalysisLoading] = useState(false);
@@ -481,6 +580,44 @@ const DashboardP2P = () => {
       window.clearTimeout(timer);
     };
   }, [smallOrderAmount, smallOrderPayTypes, includeUnverified]);
+
+  useEffect(() => {
+    const amount = Number(smallOrderAmount);
+    if (!Number.isFinite(amount) || amount <= 0) return undefined;
+
+    let active = true;
+    let controller;
+    const loadPriceHistory = async () => {
+      controller?.abort();
+      controller = new AbortController();
+      setPriceHistoryLoading(true);
+      const query = new URLSearchParams({ amount_pen: String(amount) });
+      if (historyRange === 'today') query.set('hoy', 'true');
+      else query.set('horas', historyRange === '12h' ? '12' : '24');
+
+      try {
+        const result = await requestJson(`${API_URL}/api/p2p/historial-precios?${query}`, {
+          signal: controller.signal,
+        });
+        if (active) {
+          setPriceHistory(result);
+          setPriceHistoryError('');
+        }
+      } catch (error) {
+        if (active && error.name !== 'AbortError') setPriceHistoryError(error.message);
+      } finally {
+        if (active) setPriceHistoryLoading(false);
+      }
+    };
+
+    loadPriceHistory();
+    const timer = window.setInterval(loadPriceHistory, 60000);
+    return () => {
+      active = false;
+      controller?.abort();
+      window.clearInterval(timer);
+    };
+  }, [historyRange, smallOrderAmount]);
 
   useEffect(() => {
     let active = true;
@@ -772,6 +909,17 @@ const DashboardP2P = () => {
   const smallOrderAds = smallOrderScanMatchesFilters
     ? smallOrderScan?.books?.[smallOrderSide] || []
     : [];
+  const historyAdvice = priceHistory?.aviso_horario || {
+    tipo: 'ESPERAR',
+    titulo: priceHistoryLoading ? 'Calculando aviso con el historial…' : 'Esperando historial suficiente',
+    detalle: 'Se actualizará automáticamente con nuevos precios del escáner USDT/PEN.',
+  };
+  const historyAdviceClass = {
+    COMPRAR: 'border-green-700 bg-green-950/50 text-green-200',
+    VENDER: 'border-cyan-700 bg-cyan-950/50 text-cyan-200',
+    ESPERAR: 'border-amber-800 bg-amber-950/40 text-amber-200',
+  }[historyAdvice.tipo] || 'border-amber-800 bg-amber-950/40 text-amber-200';
+  const historySummary = priceHistory?.resumen;
 
   useEffect(() => {
     if (!smallOrderScanReadyForAI || lastAutoAiKeyRef.current === autoAiAnalysisKey
@@ -1102,6 +1250,39 @@ const DashboardP2P = () => {
         </section>
 
         <section className="mb-5 overflow-hidden rounded-2xl border border-cyan-900/70 bg-slate-900/80 shadow-xl">
+          <div className="flex flex-wrap gap-2 border-b border-slate-800 px-4 pt-3" role="tablist" aria-label="Vistas del escáner USDT/PEN">
+            {[
+              ['live', 'Escáner en Vivo'],
+              ['history', 'Historial y Horarios'],
+            ].map(([tab, label]) => (
+              <button
+                key={tab}
+                type="button"
+                role="tab"
+                aria-selected={scannerTab === tab}
+                onClick={() => setScannerTab(tab)}
+                className={`rounded-t-lg border-b-2 px-3 py-2 text-xs font-bold transition ${
+                  scannerTab === tab
+                    ? 'border-cyan-400 bg-slate-800/70 text-cyan-200'
+                    : 'border-transparent text-slate-400 hover:text-white'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          <aside className={`mx-4 mt-4 rounded-xl border p-3 sm:p-4 ${historyAdviceClass}`} aria-live="polite">
+            <p className="text-[10px] font-black uppercase tracking-widest opacity-75">
+              Aviso de horario · {historyAdvice.tipo}
+            </p>
+            <h3 className="mt-1 text-sm font-extrabold sm:text-base">{historyAdvice.titulo}</h3>
+            <p className="mt-1 text-xs opacity-85">{historyAdvice.detalle}</p>
+            {priceHistoryError && (
+              <p className="mt-2 text-xs text-red-200" role="alert">No se pudo actualizar el historial: {priceHistoryError}</p>
+            )}
+          </aside>
+          {scannerTab === 'live' ? (
+            <>
           <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-800 px-4 py-4">
             <div>
               <h2 className="text-base font-bold text-cyan-200 sm:text-lg">
@@ -1382,6 +1563,99 @@ const DashboardP2P = () => {
               </section>
             </aside>
           </div>
+            </>
+          ) : (
+            <div className="space-y-4 p-4">
+              <div className="flex flex-wrap items-end justify-between gap-3">
+                <div>
+                  <h2 className="text-base font-bold text-cyan-200 sm:text-lg">Historial y Horarios · USDT/PEN</h2>
+                  <p className="mt-1 text-xs text-slate-400">
+                    Curva de precios para el monto de S/ {smallOrderAmount}; se guarda como máximo un punto por minuto.
+                  </p>
+                </div>
+                <div className="flex flex-wrap gap-1.5" role="group" aria-label="Rango del historial">
+                  {[
+                    ['today', 'Hoy (desde 6am)'],
+                    ['12h', 'Últimas 12h'],
+                    ['24h', 'Últimas 24h'],
+                  ].map(([range, label]) => (
+                    <button
+                      key={range}
+                      type="button"
+                      aria-pressed={historyRange === range}
+                      onClick={() => setHistoryRange(range)}
+                      className={`rounded-lg border px-2.5 py-2 text-xs font-bold ${
+                        historyRange === range
+                          ? 'border-cyan-600 bg-cyan-950 text-cyan-200'
+                          : 'border-slate-700 bg-slate-950 text-slate-300 hover:bg-slate-800'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {priceHistoryLoading && (
+                <p className="text-xs text-slate-400" aria-live="polite">Actualizando historial…</p>
+              )}
+              {priceHistoryError && (
+                <p className="rounded-lg border border-red-900 bg-red-950/50 p-3 text-xs text-red-200" role="alert">
+                  {priceHistoryError}
+                </p>
+              )}
+
+              <div className="grid gap-3 sm:grid-cols-3">
+                {[
+                  {
+                    title: 'Mejor hora para COMPRAR (mínimo)',
+                    value: historySummary?.min_buy
+                      ? `S/ ${price(historySummary.min_buy.price)}`
+                      : '—',
+                    time: historySummary?.min_buy?.ts
+                      ? formatHistoryTime(historySummary.min_buy.ts)
+                      : 'Sin datos',
+                    color: 'text-green-300',
+                  },
+                  {
+                    title: 'Mejor hora para VENDER (máximo)',
+                    value: historySummary?.max_sell
+                      ? `S/ ${price(historySummary.max_sell.price)}`
+                      : '—',
+                    time: historySummary?.max_sell?.ts
+                      ? formatHistoryTime(historySummary.max_sell.ts)
+                      : 'Sin datos',
+                    color: 'text-cyan-300',
+                  },
+                  {
+                    title: 'Mejor spread del día',
+                    value: historySummary?.best_spread
+                      ? `${historySummary.best_spread.spread_net_pct > 0 ? '+' : ''}${historySummary.best_spread.spread_net_pct.toFixed(3)}%`
+                      : '—',
+                    time: historySummary?.best_spread?.ts
+                      ? formatHistoryTime(historySummary.best_spread.ts)
+                      : 'Sin datos',
+                    color: 'text-violet-300',
+                  },
+                ].map(card => (
+                  <article key={card.title} className="rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+                    <p className="text-[10px] font-bold uppercase tracking-wide text-slate-400">{card.title}</p>
+                    <p className={`mt-2 text-lg font-black ${card.color}`}>{card.value}</p>
+                    <p className="mt-1 text-xs text-slate-500">{card.time}</p>
+                  </article>
+                ))}
+              </div>
+
+              <PriceHistoryChart points={priceHistory?.puntos || []} />
+              <p className="text-[10px] text-slate-500">
+                Promedio compra: {historySummary?.avg_buy == null ? '—' : `S/ ${price(historySummary.avg_buy)}`}
+                {' · '}
+                promedio venta: {historySummary?.avg_sell == null ? '—' : `S/ ${price(historySummary.avg_sell)}`}
+                {' · '}
+                {priceHistory?.puntos?.length || 0} puntos
+              </p>
+            </div>
+          )}
         </section>
 
         <section className="mb-5">
