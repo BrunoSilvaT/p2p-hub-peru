@@ -110,26 +110,35 @@ const price = value => Number(value || 0).toLocaleString('es-PE', {
 const SMALL_ORDER_MAKER_FEE_RATE = 0.0025;
 const SMALL_ORDER_ROUND_CAPITAL = 300;
 
+const calculateMakerRound = (buyPriceValue, sellPriceValue, capital = SMALL_ORDER_ROUND_CAPITAL) => {
+  const buyPrice = Number(buyPriceValue);
+  const sellPrice = Number(sellPriceValue);
+  if (!Number.isFinite(buyPrice) || buyPrice <= 0
+    || !Number.isFinite(sellPrice) || sellPrice <= 0) return null;
+  const netPerUsdt = sellPrice - buyPrice
+    - (buyPrice + sellPrice) * SMALL_ORDER_MAKER_FEE_RATE;
+  return {
+    buyPrice,
+    sellPrice,
+    netPerUsdt,
+    netProfit: (capital / buyPrice) * netPerUsdt,
+    netSpreadPct: (netPerUsdt / buyPrice) * 100,
+  };
+};
+
 const evaluateSmallOrderTop10 = scan => {
   const buyAds = scan?.books?.SELL?.slice(0, 10) || [];
   const sellAds = scan?.books?.BUY?.slice(0, 10) || [];
   const pairs = [];
 
   buyAds.forEach((buyAd, buyIndex) => {
-    const buyPrice = Number(buyAd.price);
-    if (!Number.isFinite(buyPrice) || buyPrice <= 0) return;
     sellAds.forEach((sellAd, sellIndex) => {
-      const sellPrice = Number(sellAd.price);
-      if (!Number.isFinite(sellPrice) || sellPrice <= 0) return;
-      const netPerUsdt = sellPrice - buyPrice
-        - (buyPrice + sellPrice) * SMALL_ORDER_MAKER_FEE_RATE;
+      const calculation = calculateMakerRound(buyAd.price, sellAd.price);
+      if (!calculation) return;
       pairs.push({
         buyPosition: buyIndex + 1,
         sellPosition: sellIndex + 1,
-        buyPrice,
-        sellPrice,
-        netPerUsdt,
-        netProfit: (SMALL_ORDER_ROUND_CAPITAL / buyPrice) * netPerUsdt,
+        ...calculation,
       });
     });
   });
@@ -198,6 +207,8 @@ const DashboardP2P = () => {
     USDC: { COMPRA: false, VENTA: false },
   });
   const radarFiltersRef = useRef(readRadarFilters());
+  const smallOrderScanRef = useRef(smallOrderScan);
+  smallOrderScanRef.current = smallOrderScan;
   const lastAiCallAtRef = useRef(0);
   const lastAutoAiKeyRef = useRef(null);
   const pendingAutoAiKeyRef = useRef(null);
@@ -374,12 +385,17 @@ const DashboardP2P = () => {
           signal: controller.signal,
         });
         if (active) {
+          const smallScan = smallOrderScanRef.current;
           PROTECTED_ASSETS.forEach(asset => {
             const store = result.passive_stores?.[asset.toLowerCase()];
             PROTECTED_TYPES.forEach(tipo => {
               const fixedPrice = protectedAdsRef.current[asset][tipo];
-              const marketPrice = Number(tipo === 'COMPRA' ? store?.buy_price : store?.sell_price);
-              const hasMarketPrice = store?.available && Number.isFinite(marketPrice);
+              const marketPrice = Number(asset === 'USDT'
+                ? (tipo === 'COMPRA' ? smallScan?.best_buy_price : smallScan?.best_sell_price)
+                : (tipo === 'COMPRA' ? store?.buy_price : store?.sell_price));
+              const hasMarketPrice = asset === 'USDT'
+                ? Boolean(smallScan && !smallScan.stale && Number.isFinite(marketPrice) && marketPrice > 0)
+                : Boolean(store?.available) && Number.isFinite(marketPrice);
               const isDanger = fixedPrice !== null && hasMarketPrice
                 && (tipo === 'COMPRA'
                   ? marketPrice < fixedPrice - 0.005
@@ -600,12 +616,28 @@ const DashboardP2P = () => {
     }
   };
 
+  const currentSmallOrderPayTypesKey = [...smallOrderPayTypes].sort().join('|');
+  const scannedSmallOrderPayTypesKey = [...(smallOrderScan?.pay_types || [])].sort().join('|');
+  const parsedSmallOrderAmount = Number(smallOrderAmount);
+  const isSmallOrderAmountValid = Number.isFinite(parsedSmallOrderAmount)
+    && parsedSmallOrderAmount >= 30
+    && parsedSmallOrderAmount <= 50;
+  const smallOrderScanMatchesFilters = Boolean(smallOrderScan)
+    && isSmallOrderAmountValid
+    && Number(smallOrderScan.amount) === Number(smallOrderAmount)
+    && Boolean(smallOrderScan.include_unverified) === includeUnverified
+    && scannedSmallOrderPayTypesKey === currentSmallOrderPayTypesKey;
+  const smallOrderScanReadyForAI = smallOrderScanMatchesFilters && !smallOrderScan.stale;
   const protectionStatus = Object.fromEntries(PROTECTED_ASSETS.map(asset => {
     const store = radar?.passive_stores?.[asset.toLowerCase()];
     const statuses = Object.fromEntries(PROTECTED_TYPES.map(tipo => {
-      const marketPrice = Number(tipo === 'COMPRA' ? store?.buy_price : store?.sell_price);
+      const marketPrice = Number(asset === 'USDT'
+        ? (tipo === 'COMPRA' ? smallOrderScan?.best_buy_price : smallOrderScan?.best_sell_price)
+        : (tipo === 'COMPRA' ? store?.buy_price : store?.sell_price));
       const fixedPrice = protectedAds[asset][tipo];
-      const hasMarketPrice = Boolean(store?.available) && Number.isFinite(marketPrice);
+      const hasMarketPrice = asset === 'USDT'
+        ? smallOrderScanReadyForAI && Number.isFinite(marketPrice) && marketPrice > 0
+        : Boolean(store?.available) && Number.isFinite(marketPrice);
       const isDanger = fixedPrice !== null && hasMarketPrice
         && (tipo === 'COMPRA'
           ? marketPrice < fixedPrice - 0.005
@@ -621,26 +653,31 @@ const DashboardP2P = () => {
     ? 'border-amber-500 bg-amber-500/10 text-amber-300'
     : 'border-green-500 bg-green-500/10 text-green-300';
   const passiveStores = radar?.passive_stores || {};
-  const buyOpenUrl = radar?.buy_perfil_url || radar?.buy_binance_url;
-  const sellOpenUrl = radar?.sell_perfil_url || radar?.sell_binance_url;
   const bestAlert = passiveStores.best_alert;
   const smallOrderTop10 = evaluateSmallOrderTop10(smallOrderScan);
-  const currentSmallOrderPayTypesKey = [...smallOrderPayTypes].sort().join('|');
-  const scannedSmallOrderPayTypesKey = [...(smallOrderScan?.pay_types || [])].sort().join('|');
-  const parsedSmallOrderAmount = Number(smallOrderAmount);
-  const isSmallOrderAmountValid = Number.isFinite(parsedSmallOrderAmount)
-    && parsedSmallOrderAmount >= 30
-    && parsedSmallOrderAmount <= 50;
-  const smallOrderScanMatchesFilters = Boolean(smallOrderScan)
-    && isSmallOrderAmountValid
-    && Number(smallOrderScan.amount) === Number(smallOrderAmount)
-    && Boolean(smallOrderScan.include_unverified) === includeUnverified
-    && scannedSmallOrderPayTypesKey === currentSmallOrderPayTypesKey;
-  const smallOrderScanReadyForAI = smallOrderScanMatchesFilters && !smallOrderScan.stale;
   const smallOrderBestPair = smallOrderScanReadyForAI ? smallOrderTop10.bestPair : null;
   const hasProfitableSmallOrderPair = Boolean(
     smallOrderBestPair && smallOrderTop10.hasProfitablePair,
   );
+  const usdtSuggestedBuyPrice = smallOrderScanReadyForAI
+    ? hasProfitableSmallOrderPair
+      ? smallOrderBestPair.buyPrice
+      : smallOrderScan.best_buy_price
+    : null;
+  const usdtSuggestedSellPrice = smallOrderScanReadyForAI
+    ? hasProfitableSmallOrderPair
+      ? smallOrderBestPair.sellPrice
+      : smallOrderScan.best_sell_price
+    : null;
+  const usdtRound = calculateMakerRound(usdtSuggestedBuyPrice, usdtSuggestedSellPrice);
+  const usdcStore = passiveStores.usdc;
+  const usdcRound = usdcStore?.available
+    ? calculateMakerRound(usdcStore.buy_price, usdcStore.sell_price)
+    : null;
+  const thirdStore = passiveStores.third;
+  const thirdRound = thirdStore?.available
+    ? calculateMakerRound(thirdStore.buy_price, thirdStore.sell_price)
+    : null;
   const smallOrderGrossPerUsdt = smallOrderBestPair
     ? smallOrderBestPair.sellPrice - smallOrderBestPair.buyPrice
     : null;
@@ -901,7 +938,7 @@ const DashboardP2P = () => {
           {radarError && <p className="mb-4 rounded-lg bg-red-950/60 p-3 text-sm text-red-200" role="alert">{radarError}</p>}
 
           <div className="space-y-4">
-                <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+                <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-5">
                   <article
                     className={`flex min-h-36 min-w-0 flex-col items-center justify-center gap-2 rounded-xl border p-3 text-center ${signalClass}`}
                     aria-live="polite"
@@ -917,42 +954,92 @@ const DashboardP2P = () => {
                     </p>
                   </article>
 
-                  <article className="flex min-h-36 min-w-0 flex-col justify-between rounded-xl border border-sky-800/70 bg-slate-950/70 p-4">
+                  <article className="flex min-h-36 min-w-0 flex-col justify-between rounded-xl border border-cyan-800/70 bg-slate-950/70 p-3">
                     <div>
-                      <p className="text-xs font-bold uppercase tracking-wider text-sky-300">DÓNDE Y A CUÁNTO COMPRAR</p>
-                      <p className="mt-3 text-lg font-bold">{radar?.buy_bank || 'Cargando...'}</p>
-                      <p className="font-mono text-3xl font-extrabold text-white">S/ {radar ? price(radar.buy_price) : '—'}</p>
-                    </div>
-                    <div className="mt-3 flex items-center gap-2">
-                      <button disabled={!radar} onClick={() => copyPrice(radar.buy_price)} className="rounded-lg bg-sky-700 px-3 py-1.5 text-xs font-bold hover:bg-sky-600 disabled:opacity-50">
-                        Copiar
-                      </button>
-                      {buyOpenUrl ? (
-                        <a href={buyOpenUrl} target="_blank" rel="noopener noreferrer" className="rounded-lg bg-slate-700 px-3 py-1.5 text-xs font-bold hover:bg-slate-600">
-                          Abrir
-                        </a>
+                      <p className="text-xs font-bold uppercase tracking-wider text-cyan-300">USDT · PRINCIPAL</p>
+                      <p className="mt-1 text-[10px] text-slate-500">
+                        {hasProfitableSmallOrderPair
+                          ? `Top 10 rentable · Compra #${smallOrderBestPair.buyPosition} / Venta #${smallOrderBestPair.sellPosition}`
+                          : 'Mejores precios actuales del libro · monto S/ 30–50'}
+                      </p>
+                      {usdtRound ? (
+                        <div className="mt-3 space-y-1.5 text-xs">
+                          <p className="flex justify-between gap-2">
+                            <span>Compra sugerida</span>
+                            <strong className="font-mono">S/ {price(usdtRound.buyPrice)}</strong>
+                          </p>
+                          <p className="flex justify-between gap-2">
+                            <span>Venta sugerida</span>
+                            <strong className="font-mono">S/ {price(usdtRound.sellPrice)}</strong>
+                          </p>
+                          <p className="flex justify-between gap-2">
+                            <span>Spread neto (−0.50%)</span>
+                            <strong>{usdtRound.netSpreadPct.toFixed(3)}%</strong>
+                          </p>
+                          <p className="flex justify-between gap-2 border-t border-slate-800 pt-1.5">
+                            <span>Neto · vuelta S/ 300</span>
+                            <strong className={usdtRound.netProfit > 0 ? 'text-green-300' : 'text-red-300'}>
+                              {usdtRound.netProfit > 0 ? '+' : ''}S/ {money(usdtRound.netProfit)}
+                            </strong>
+                          </p>
+                        </div>
                       ) : (
-                        <span className="rounded-lg bg-slate-800 px-3 py-1.5 text-xs font-bold text-slate-500">Abrir</span>
+                        <p className="mt-3 text-xs text-slate-400">
+                          {smallOrderScanReadyForAI ? 'Sin liquidez válida en PEN.' : 'Esperando escáner USDT/PEN vigente.'}
+                        </p>
                       )}
                     </div>
                   </article>
 
-                  <article className="flex min-h-36 min-w-0 flex-col justify-between rounded-xl border border-violet-800/70 bg-slate-950/70 p-4">
+                  <article className="flex min-h-36 min-w-0 flex-col justify-between rounded-xl border border-violet-800/70 bg-slate-950/70 p-3">
                     <div>
-                      <p className="text-xs font-bold uppercase tracking-wider text-violet-300">DÓNDE Y A CUÁNTO VENDER</p>
-                      <p className="mt-3 text-lg font-bold">{radar?.sell_bank || 'Cargando...'}</p>
-                      <p className="font-mono text-3xl font-extrabold text-white">S/ {radar ? price(radar.sell_price) : '—'}</p>
-                    </div>
-                    <div className="mt-3 flex items-center gap-2">
-                      <button disabled={!radar} onClick={() => copyPrice(radar.sell_price)} className="rounded-lg bg-violet-700 px-3 py-1.5 text-xs font-bold hover:bg-violet-600 disabled:opacity-50">
-                        Copiar
-                      </button>
-                      {sellOpenUrl ? (
-                        <a href={sellOpenUrl} target="_blank" rel="noopener noreferrer" className="rounded-lg bg-slate-700 px-3 py-1.5 text-xs font-bold hover:bg-slate-600">
-                          Abrir
-                        </a>
+                      <p className="text-xs font-bold uppercase tracking-wider text-violet-300">USDC</p>
+                      {usdcRound ? (
+                        <div className="mt-3 space-y-1.5 text-xs">
+                          <p className="flex justify-between gap-2">
+                            <span>Compra · {usdcStore.buy_bank || 'Banco —'}</span>
+                            <strong className="font-mono">S/ {price(usdcRound.buyPrice)}</strong>
+                          </p>
+                          <p className="flex justify-between gap-2">
+                            <span>Venta · {usdcStore.sell_bank || 'Banco —'}</span>
+                            <strong className="font-mono">S/ {price(usdcRound.sellPrice)}</strong>
+                          </p>
+                          <p className="flex justify-between gap-2 border-t border-slate-800 pt-1.5">
+                            <span>Neto · vuelta S/ 300</span>
+                            <strong className={usdcRound.netProfit > 0 ? 'text-green-300' : 'text-red-300'}>
+                              {usdcRound.netProfit > 0 ? '+' : ''}S/ {money(usdcRound.netProfit)}
+                            </strong>
+                          </p>
+                        </div>
                       ) : (
-                        <span className="rounded-lg bg-slate-800 px-3 py-1.5 text-xs font-bold text-slate-500">Abrir</span>
+                        <p className="mt-3 text-xs text-slate-400">Sin liquidez válida en PEN.</p>
+                      )}
+                    </div>
+                  </article>
+
+                  <article className="flex min-h-36 min-w-0 flex-col justify-between rounded-xl border border-fuchsia-800/70 bg-slate-950/70 p-3">
+                    <div>
+                      <p className="text-xs font-bold uppercase tracking-wider text-fuchsia-300">FDUSD / DAI · 3RA MONEDA</p>
+                      {thirdRound ? (
+                        <div className="mt-3 space-y-1.5 text-xs">
+                          <p className="text-[10px] text-slate-500">Activo: {thirdStore.asset || '—'}</p>
+                          <p className="flex justify-between gap-2">
+                            <span>Compra · {thirdStore.buy_bank || 'Banco —'}</span>
+                            <strong className="font-mono">S/ {price(thirdRound.buyPrice)}</strong>
+                          </p>
+                          <p className="flex justify-between gap-2">
+                            <span>Venta · {thirdStore.sell_bank || 'Banco —'}</span>
+                            <strong className="font-mono">S/ {price(thirdRound.sellPrice)}</strong>
+                          </p>
+                          <p className="flex justify-between gap-2 border-t border-slate-800 pt-1.5">
+                            <span>Neto · vuelta S/ 300</span>
+                            <strong className={thirdRound.netProfit > 0 ? 'text-green-300' : 'text-red-300'}>
+                              {thirdRound.netProfit > 0 ? '+' : ''}S/ {money(thirdRound.netProfit)}
+                            </strong>
+                          </p>
+                        </div>
+                      ) : (
+                        <p className="mt-3 text-xs text-slate-400">Sin liquidez válida en PEN.</p>
                       )}
                     </div>
                   </article>
