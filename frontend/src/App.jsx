@@ -126,7 +126,7 @@ const calculateMakerRound = (buyPriceValue, sellPriceValue, capital = SMALL_ORDE
   };
 };
 
-const evaluateSmallOrderTop10 = scan => {
+const evaluateSmallOrderTop10 = (scan, minimumProfit) => {
   const buyAds = scan?.books?.SELL?.slice(0, 10) || [];
   const sellAds = scan?.books?.BUY?.slice(0, 10) || [];
   const pairs = [];
@@ -149,14 +149,18 @@ const evaluateSmallOrderTop10 = scan => {
       - Math.max(second.buyPosition, second.sellPosition)
     || second.netProfit - first.netProfit
   );
-  const profitablePairs = pairs.filter(pair => pair.netProfit > 0).sort(byRotationPriority);
-  const bestPair = profitablePairs[0]
-    || [...pairs].sort((first, second) => (
-      second.netProfit - first.netProfit || byRotationPriority(first, second)
-    ))[0]
-    || null;
+  const targetPairs = pairs
+    .filter(pair => pair.netProfit >= minimumProfit)
+    .sort(byRotationPriority);
+  const bestProfitPair = [...pairs].sort((first, second) => (
+    second.netProfit - first.netProfit || byRotationPriority(first, second)
+  ))[0] || null;
 
-  return { bestPair, hasProfitablePair: profitablePairs.length > 0 };
+  return {
+    bestPair: targetPairs[0] || bestProfitPair,
+    hasTargetPair: targetPairs.length > 0,
+    hasProfitablePair: pairs.some(pair => pair.netProfit > 0),
+  };
 };
 
 const DashboardP2P = () => {
@@ -170,6 +174,7 @@ const DashboardP2P = () => {
   const [syncing, setSyncing] = useState(false);
   const [syncMessage, setSyncMessage] = useState('');
   const syncInFlightRef = useRef(false);
+  const [minimumProfitTarget, setMinimumProfitTarget] = useState('1.00');
   const [balanceDrafts, setBalanceDrafts] = useState(
     Object.fromEntries(BANKS.map(bank => [bank, '0.00'])),
   );
@@ -676,10 +681,22 @@ const DashboardP2P = () => {
     : 'border-green-500 bg-green-500/10 text-green-300';
   const passiveStores = radar?.passive_stores || {};
   const bestAlert = passiveStores.best_alert;
-  const smallOrderTop10 = evaluateSmallOrderTop10(smallOrderScan);
+  const parsedMinimumProfitTarget = Number(minimumProfitTarget);
+  const effectiveMinimumProfitTarget = minimumProfitTarget.trim() !== ''
+    && Number.isFinite(parsedMinimumProfitTarget)
+    && parsedMinimumProfitTarget >= 0
+    ? parsedMinimumProfitTarget
+    : 1;
+  const smallOrderTop10 = evaluateSmallOrderTop10(
+    smallOrderScan,
+    effectiveMinimumProfitTarget,
+  );
   const smallOrderBestPair = smallOrderScanReadyForAI ? smallOrderTop10.bestPair : null;
   const hasProfitableSmallOrderPair = Boolean(
     smallOrderBestPair && smallOrderTop10.hasProfitablePair,
+  );
+  const hasTargetSmallOrderPair = Boolean(
+    smallOrderBestPair && smallOrderTop10.hasTargetPair,
   );
   const usdtSuggestedBuyPrice = smallOrderScanReadyForAI
     ? hasProfitableSmallOrderPair
@@ -711,6 +728,12 @@ const DashboardP2P = () => {
     ? (smallOrderBestPair.netPerUsdt / smallOrderBestPair.buyPrice) * 100
     : null;
   const smallOrderNetProfit = smallOrderBestPair?.netProfit ?? null;
+  const smallOrderProfitShortfall = smallOrderNetProfit === null
+    ? null
+    : Math.max(0, effectiveMinimumProfitTarget - smallOrderNetProfit);
+  const smallOrderNetProfitDescription = smallOrderNetProfit === null
+    ? null
+    : `${smallOrderNetProfit > 0 ? '+' : ''}S/ ${money(smallOrderNetProfit)}`;
   const smallOrderNetProfitDisplay = smallOrderNetProfit === null
     ? '—'
     : `${smallOrderNetProfit > 0 ? '+' : ''}S/ ${smallOrderNetProfit.toLocaleString('es-PE', {
@@ -733,14 +756,18 @@ const DashboardP2P = () => {
       label: 'ESPERANDO DATOS ACTUALES',
       className: 'border-slate-700 bg-slate-900 text-slate-300',
     }
-    : hasProfitableSmallOrderPair
+    : hasTargetSmallOrderPair
       ? {
         label: `CONVIENE: Compra #${smallOrderBestPair.buyPosition} / Venta #${smallOrderBestPair.sellPosition}`,
         className: 'border-green-700 bg-green-950/50 text-green-300',
       }
       : {
-        label: 'NO CONVIENE - ESPERAR',
-        className: 'border-red-800 bg-red-950/40 text-red-300',
+        label: smallOrderNetProfit !== null && smallOrderNetProfit > 0
+          ? 'META NO ALCANZADA'
+          : 'NO CONVIENE - ESPERAR',
+        className: smallOrderNetProfit !== null && smallOrderNetProfit > 0
+          ? 'border-amber-700 bg-amber-950/40 text-amber-300'
+          : 'border-red-800 bg-red-950/40 text-red-300',
       };
   const smallOrderAds = smallOrderScanMatchesFilters
     ? smallOrderScan?.books?.[smallOrderSide] || []
@@ -1240,8 +1267,29 @@ const DashboardP2P = () => {
             </div>
 
             <aside className={`h-fit rounded-xl border p-4 ${convenienceStatus.className}`}>
-              <p className="text-[11px] font-black uppercase tracking-widest opacity-80">Semáforo de Conveniencia</p>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-[11px] font-black uppercase tracking-widest opacity-80">Semáforo de Conveniencia</p>
+                <label htmlFor="minimum-profit-target" className="flex items-center gap-1.5 text-[10px] font-semibold text-slate-300">
+                  Meta mínima (S/)
+                  <input
+                    id="minimum-profit-target"
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    value={minimumProfitTarget}
+                    onChange={event => setMinimumProfitTarget(event.target.value)}
+                    className="w-20 rounded border border-slate-600 bg-slate-950 px-1.5 py-1 text-right text-xs text-white outline-none focus:border-cyan-400"
+                  />
+                </label>
+              </div>
               <p className="mt-2 text-lg font-black leading-tight" aria-live="polite">{convenienceStatus.label}</p>
+              {smallOrderScanReadyForAI && !hasTargetSmallOrderPair && (
+                <p className="mt-1 text-xs font-semibold">
+                  {smallOrderBestPair && smallOrderProfitShortfall !== null
+                    ? `Mejor actual: ${smallOrderNetProfitDescription} · Falta S/ ${money(smallOrderProfitShortfall)} para meta`
+                    : 'Sin combinaciones válidas en el Top 10.'}
+                </p>
+              )}
               {smallOrderBestPair && (
                 <div className="mt-3 rounded-lg border border-current/20 bg-slate-950/40 p-3 text-xs">
                   <p className="flex justify-between gap-2">
