@@ -107,6 +107,49 @@ const price = value => Number(value || 0).toLocaleString('es-PE', {
   maximumFractionDigits: 3,
 });
 
+const SMALL_ORDER_MAKER_FEE_RATE = 0.0025;
+const SMALL_ORDER_ROUND_CAPITAL = 300;
+
+const evaluateSmallOrderTop10 = scan => {
+  const buyAds = scan?.books?.SELL?.slice(0, 10) || [];
+  const sellAds = scan?.books?.BUY?.slice(0, 10) || [];
+  const pairs = [];
+
+  buyAds.forEach((buyAd, buyIndex) => {
+    const buyPrice = Number(buyAd.price);
+    if (!Number.isFinite(buyPrice) || buyPrice <= 0) return;
+    sellAds.forEach((sellAd, sellIndex) => {
+      const sellPrice = Number(sellAd.price);
+      if (!Number.isFinite(sellPrice) || sellPrice <= 0) return;
+      const netPerUsdt = sellPrice - buyPrice
+        - (buyPrice + sellPrice) * SMALL_ORDER_MAKER_FEE_RATE;
+      pairs.push({
+        buyPosition: buyIndex + 1,
+        sellPosition: sellIndex + 1,
+        buyPrice,
+        sellPrice,
+        netPerUsdt,
+        netProfit: (SMALL_ORDER_ROUND_CAPITAL / buyPrice) * netPerUsdt,
+      });
+    });
+  });
+
+  const byRotationPriority = (first, second) => (
+    first.buyPosition + first.sellPosition - second.buyPosition - second.sellPosition
+    || Math.max(first.buyPosition, first.sellPosition)
+      - Math.max(second.buyPosition, second.sellPosition)
+    || second.netProfit - first.netProfit
+  );
+  const profitablePairs = pairs.filter(pair => pair.netProfit > 0).sort(byRotationPriority);
+  const bestPair = profitablePairs[0]
+    || [...pairs].sort((first, second) => (
+      second.netProfit - first.netProfit || byRotationPriority(first, second)
+    ))[0]
+    || null;
+
+  return { bestPair, hasProfitablePair: profitablePairs.length > 0 };
+};
+
 const DashboardP2P = () => {
   const [radar, setRadar] = useState(null);
   const [radarError, setRadarError] = useState('');
@@ -155,6 +198,12 @@ const DashboardP2P = () => {
     USDC: { COMPRA: false, VENTA: false },
   });
   const radarFiltersRef = useRef(readRadarFilters());
+  const lastAiCallAtRef = useRef(0);
+  const lastAutoAiKeyRef = useRef(null);
+  const pendingAutoAiKeyRef = useRef(null);
+  const aiAnalysisInFlightRef = useRef(false);
+  const analyzeP2PWithAIRef = useRef(null);
+  const autoAnalysisKeyRef = useRef('');
 
   const tocarTimbreAlerta = async () => {
     const AudioContextClass = window.AudioContext;
@@ -369,7 +418,7 @@ const DashboardP2P = () => {
 
   useEffect(() => {
     const amount = Number(smallOrderAmount);
-    if (!Number.isFinite(amount) || amount < 30 || amount > 50000) return undefined;
+    if (!Number.isFinite(amount) || amount < 30 || amount > 50) return undefined;
 
     let active = true;
     let controller;
@@ -410,11 +459,6 @@ const DashboardP2P = () => {
       window.clearTimeout(timer);
     };
   }, [smallOrderAmount, smallOrderPayTypes, includeUnverified]);
-
-  useEffect(() => {
-    setAiRecommendation(null);
-    setAiAnalysisError('');
-  }, [smallOrderAmount, smallOrderPayTypes, includeUnverified, capitalVuelta]);
 
   useEffect(() => {
     let active = true;
@@ -492,6 +536,10 @@ const DashboardP2P = () => {
   };
 
   const analyzeP2PWithAI = async () => {
+    if (aiAnalysisInFlightRef.current) return;
+    aiAnalysisInFlightRef.current = true;
+    lastAiCallAtRef.current = Date.now();
+    const requestAnalysisKey = autoAnalysisKeyRef.current;
     setAiAnalysisLoading(true);
     setAiAnalysisError('');
     try {
@@ -502,7 +550,7 @@ const DashboardP2P = () => {
           amount: Number(smallOrderAmount),
           pay_types: smallOrderPayTypes,
           include_unverified: includeUnverified,
-          capital: Number(capitalVuelta),
+          capital: SMALL_ORDER_ROUND_CAPITAL,
           commission_pct: 0.5,
           active_buy_price: smallOrderScan?.best_buy_price ?? null,
           active_sell_price: smallOrderScan?.best_sell_price ?? null,
@@ -510,14 +558,17 @@ const DashboardP2P = () => {
       });
       setAiRecommendation({
         ...result,
-        capital_vuelta: Number(capitalVuelta),
+        capital_vuelta: SMALL_ORDER_ROUND_CAPITAL,
+        analysis_key: requestAnalysisKey,
       });
     } catch (error) {
       setAiAnalysisError(error.message);
     } finally {
+      aiAnalysisInFlightRef.current = false;
       setAiAnalysisLoading(false);
     }
   };
+  analyzeP2PWithAIRef.current = analyzeP2PWithAI;
 
   const toggleProtectedAd = (asset, tipo) => {
     const currentPrice = protectedAdsRef.current[asset][tipo];
@@ -573,56 +624,103 @@ const DashboardP2P = () => {
   const buyOpenUrl = radar?.buy_perfil_url || radar?.buy_binance_url;
   const sellOpenUrl = radar?.sell_perfil_url || radar?.sell_binance_url;
   const bestAlert = passiveStores.best_alert;
-  const passiveStoreCards = [
-    { key: 'usdt', label: 'TIENDA PASIVA USDT' },
-    { key: 'usdc', label: 'TIENDA PASIVA USDC' },
-    {
-      key: 'third',
-      label: `TIENDA PASIVA ${passiveStores.third?.asset || 'FDUSD / DAI'}`,
-    },
-  ];
-  const smallOrderBuyPrice = smallOrderScan?.best_buy_price ?? null;
-  const smallOrderSellPrice = smallOrderScan?.best_sell_price ?? null;
-  const hasSmallOrderMarket = Number(smallOrderBuyPrice) > 0 && Number(smallOrderSellPrice) > 0;
-  const smallOrderGrossPerUsdt = hasSmallOrderMarket
-    ? Number(smallOrderSellPrice) - Number(smallOrderBuyPrice)
+  const smallOrderTop10 = evaluateSmallOrderTop10(smallOrderScan);
+  const currentSmallOrderPayTypesKey = [...smallOrderPayTypes].sort().join('|');
+  const scannedSmallOrderPayTypesKey = [...(smallOrderScan?.pay_types || [])].sort().join('|');
+  const parsedSmallOrderAmount = Number(smallOrderAmount);
+  const isSmallOrderAmountValid = Number.isFinite(parsedSmallOrderAmount)
+    && parsedSmallOrderAmount >= 30
+    && parsedSmallOrderAmount <= 50;
+  const smallOrderScanMatchesFilters = Boolean(smallOrderScan)
+    && isSmallOrderAmountValid
+    && Number(smallOrderScan.amount) === Number(smallOrderAmount)
+    && Boolean(smallOrderScan.include_unverified) === includeUnverified
+    && scannedSmallOrderPayTypesKey === currentSmallOrderPayTypesKey;
+  const smallOrderScanReadyForAI = smallOrderScanMatchesFilters && !smallOrderScan.stale;
+  const smallOrderBestPair = smallOrderScanReadyForAI ? smallOrderTop10.bestPair : null;
+  const hasProfitableSmallOrderPair = Boolean(
+    smallOrderBestPair && smallOrderTop10.hasProfitablePair,
+  );
+  const smallOrderGrossPerUsdt = smallOrderBestPair
+    ? smallOrderBestPair.sellPrice - smallOrderBestPair.buyPrice
     : null;
-  const smallOrderNetPerUsdt = hasSmallOrderMarket
-    ? smallOrderGrossPerUsdt
-      - (Number(smallOrderBuyPrice) + Number(smallOrderSellPrice)) * 0.0025
+  const smallOrderNetPerUsdt = smallOrderBestPair?.netPerUsdt ?? null;
+  const smallOrderGrossSpreadPct = smallOrderBestPair
+    ? (smallOrderGrossPerUsdt / smallOrderBestPair.buyPrice) * 100
     : null;
-  const smallOrderGrossSpreadPct = hasSmallOrderMarket
-    ? (smallOrderGrossPerUsdt / Number(smallOrderBuyPrice)) * 100
+  const smallOrderNetSpreadPct = smallOrderBestPair
+    ? (smallOrderBestPair.netPerUsdt / smallOrderBestPair.buyPrice) * 100
     : null;
-  const smallOrderNetSpreadPct = smallOrderGrossSpreadPct === null
-    ? null
-    : smallOrderGrossSpreadPct - 0.5;
-  const smallOrderCapital = Number(capitalVuelta);
-  const smallOrderNetProfit = hasSmallOrderMarket
-    && Number.isFinite(smallOrderCapital)
-    && smallOrderCapital > 0
-    ? (smallOrderCapital / Number(smallOrderBuyPrice)) * smallOrderNetPerUsdt
-    : null;
-  const convenienceStatus = !hasSmallOrderMarket
+  const smallOrderNetProfit = smallOrderBestPair?.netProfit ?? null;
+  const smallOrderNetProfitDisplay = smallOrderNetProfit === null
+    ? '—'
+    : `${smallOrderNetProfit > 0 ? '+' : ''}S/ ${smallOrderNetProfit.toLocaleString('es-PE', {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 4,
+    })}`;
+  const selectedTop10PairKey = smallOrderBestPair
+    ? `B${smallOrderBestPair.buyPosition}@${smallOrderBestPair.buyPrice}`
+      + `/S${smallOrderBestPair.sellPosition}@${smallOrderBestPair.sellPrice}`
+    : 'sin-combinacion';
+  const autoAiAnalysisKey = [
+    smallOrderAmount,
+    currentSmallOrderPayTypesKey,
+    includeUnverified ? 'todos' : 'verificados',
+    selectedTop10PairKey,
+  ].join('|');
+  autoAnalysisKeyRef.current = autoAiAnalysisKey;
+  const convenienceStatus = !smallOrderScanMatchesFilters || smallOrderScan.stale
     ? {
-      label: 'ESPERANDO PRECIOS',
+      label: 'ESPERANDO DATOS ACTUALES',
       className: 'border-slate-700 bg-slate-900 text-slate-300',
     }
-    : smallOrderNetPerUsdt >= 0.03
+    : hasProfitableSmallOrderPair
       ? {
-        label: 'OPERACIÓN CONVENIENTE',
+        label: `CONVIENE: Compra #${smallOrderBestPair.buyPosition} / Venta #${smallOrderBestPair.sellPosition}`,
         className: 'border-green-700 bg-green-950/50 text-green-300',
       }
-      : smallOrderNetPerUsdt >= 0.018
-        ? {
-          label: 'MARGEN AJUSTADO',
-          className: 'border-amber-700 bg-amber-950/40 text-amber-300',
-        }
-        : {
-          label: 'NO CONVIENE - PÉRDIDA',
-          className: 'border-red-800 bg-red-950/40 text-red-300',
-        };
-  const smallOrderAds = smallOrderScan?.books?.[smallOrderSide] || [];
+      : {
+        label: 'NO CONVIENE - ESPERAR',
+        className: 'border-red-800 bg-red-950/40 text-red-300',
+      };
+  const smallOrderAds = smallOrderScanMatchesFilters
+    ? smallOrderScan?.books?.[smallOrderSide] || []
+    : [];
+
+  useEffect(() => {
+    if (!smallOrderScanReadyForAI || lastAutoAiKeyRef.current === autoAiAnalysisKey
+      || pendingAutoAiKeyRef.current === autoAiAnalysisKey) return undefined;
+
+    pendingAutoAiKeyRef.current = autoAiAnalysisKey;
+    let timer;
+    let cancelled = false;
+    const analyzeWhenAllowed = () => {
+      if (cancelled) return;
+      const cooldownRemaining = 60000 - (Date.now() - lastAiCallAtRef.current);
+      if (cooldownRemaining > 0) {
+        timer = window.setTimeout(analyzeWhenAllowed, cooldownRemaining);
+        return;
+      }
+      if (aiAnalysisInFlightRef.current) {
+        timer = window.setTimeout(analyzeWhenAllowed, 1000);
+        return;
+      }
+      pendingAutoAiKeyRef.current = null;
+      lastAutoAiKeyRef.current = autoAiAnalysisKey;
+      lastAiCallAtRef.current = Date.now();
+      analyzeP2PWithAIRef.current?.();
+    };
+
+    timer = window.setTimeout(analyzeWhenAllowed, 0);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      if (pendingAutoAiKeyRef.current === autoAiAnalysisKey) {
+        pendingAutoAiKeyRef.current = null;
+      }
+    };
+  }, [autoAiAnalysisKey, smallOrderScanReadyForAI]);
+
   const bestAlertCard = (
     <article className={`flex min-h-36 min-w-0 flex-col justify-center rounded-xl border p-4 ${bestAlert?.exceeds_threshold ? 'border-green-700/70 bg-green-950/30' : 'border-amber-800/70 bg-slate-950/70'}`} aria-live="polite">
       <p className="text-xs font-bold uppercase tracking-wider text-amber-300">Alerta de los 3</p>
@@ -647,7 +745,7 @@ const DashboardP2P = () => {
     <article className="min-w-0 rounded-xl border border-amber-800/70 bg-slate-950/70 p-3">
       <p className="mb-3 text-xs font-bold uppercase tracking-wider text-amber-300">ANUNCIO ACTIVO PROTEGIDO</p>
       <div className="grid grid-cols-1 gap-3">
-        {PROTECTED_ASSETS.map(asset => (
+        {['USDT'].map(asset => (
           <div key={asset} className="rounded-lg border border-slate-800 bg-slate-900/70 p-2">
             <p className="mb-2 text-xs font-extrabold tracking-wide text-amber-200">{asset}</p>
             <div className="flex flex-col gap-2">
@@ -861,73 +959,7 @@ const DashboardP2P = () => {
                   {bestAlertCard}
                 </div>
 
-                <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-                  {passiveStoreCards.map(({ key, label }) => {
-                    const store = passiveStores[key];
-                    return (
-                      <article key={key} className="flex min-h-44 min-w-0 flex-col justify-between rounded-xl border border-emerald-800/70 bg-slate-950/70 p-3">
-                        <div>
-                          <p className="text-xs font-bold uppercase tracking-wider text-emerald-300">{label}</p>
-                          {!radar ? (
-                            <p className="mt-3 text-xs text-slate-400">Cargando...</p>
-                          ) : store?.available ? (
-                            <>
-                              {store.stale && (
-                                <p className="mt-1 text-[10px] font-semibold text-amber-300">
-                                  Último valor válido en caché · {store.cache_age_seconds}s
-                                </p>
-                              )}
-                              <p className="mt-2 text-sm text-slate-400">
-                                Spread neto: <strong className="text-emerald-300">{Number(store.spread_net).toFixed(3)}%</strong>
-                              </p>
-                              <div className="mt-3 space-y-2 text-xs leading-tight">
-                                <div className="flex items-center justify-between gap-1">
-                                  <span className="min-w-0 text-slate-300">
-                                    Compra pasiva{store.buy_position ? ` (Pos. ${store.buy_position})` : ''}: S/ {price(store.buy_price)} · {store.buy_bank}
-                                  </span>
-                                  <div className="flex shrink-0 items-center gap-1">
-                                    <button onClick={() => copyPrice(store.buy_price)} className="rounded bg-emerald-900 px-2 py-1 text-[10px] font-bold text-emerald-200 hover:bg-emerald-800">
-                                      Copiar
-                                    </button>
-                                    {store.buy_perfil_url || store.buy_binance_url ? (
-                                      <a href={store.buy_perfil_url || store.buy_binance_url} target="_blank" rel="noopener noreferrer" className="rounded bg-slate-700 px-2 py-1 text-[10px] font-bold text-slate-200 hover:bg-slate-600">
-                                        Abrir
-                                      </a>
-                                    ) : (
-                                      <span className="rounded bg-slate-800 px-2 py-1 text-[10px] font-bold text-slate-500">Abrir</span>
-                                    )}
-                                  </div>
-                                </div>
-                                <div className="flex items-center justify-between gap-1">
-                                  <span className="min-w-0 text-slate-300">
-                                    Venta rápida (Pos. 2): S/ {price(store.sell_price)} · {store.sell_bank}
-                                  </span>
-                                  <div className="flex shrink-0 items-center gap-1">
-                                    <button onClick={() => copyPrice(store.sell_price)} className="rounded bg-emerald-900 px-2 py-1 text-[10px] font-bold text-emerald-200 hover:bg-emerald-800">
-                                      Copiar
-                                    </button>
-                                    {store.sell_perfil_url || store.sell_binance_url ? (
-                                      <a href={store.sell_perfil_url || store.sell_binance_url} target="_blank" rel="noopener noreferrer" className="rounded bg-slate-700 px-2 py-1 text-[10px] font-bold text-slate-200 hover:bg-slate-600">
-                                        Abrir
-                                      </a>
-                                    ) : (
-                                      <span className="rounded bg-slate-800 px-2 py-1 text-[10px] font-bold text-slate-500">Abrir</span>
-                                    )}
-                                  </div>
-                                </div>
-                              </div>
-                            </>
-                          ) : (
-                            <p className="mt-3 text-xs text-slate-400">Sin suficientes anuncios elegibles para una vuelta de S/ {money(capitalVuelta)}.</p>
-                          )}
-                        </div>
-                        <p className="mt-3 text-xs font-bold text-green-300">
-                          Vuelta S/ {money(capitalVuelta)}: {store?.available ? `S/ ${money(store.net_profit_vuelta)}` : '—'}
-                        </p>
-                      </article>
-                    );
-                  })}
-
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                   {protectedAdsCard}
                 </div>
 
@@ -966,8 +998,8 @@ const DashboardP2P = () => {
                   <input
                     type="number"
                     min="30"
-                    max="50000"
                     step="10"
+                    max="50"
                     value={smallOrderAmount}
                     onChange={event => setSmallOrderAmount(event.target.value)}
                     aria-label="Monto de filtro para el escáner Binance"
@@ -975,7 +1007,7 @@ const DashboardP2P = () => {
                   />
                 </label>
                 <div className="flex flex-wrap gap-1.5" aria-label="Montos rápidos">
-                  {[30, 50, 100, 300].map(amount => (
+                  {[30, 50].map(amount => (
                     <button
                       key={amount}
                       type="button"
@@ -1039,9 +1071,9 @@ const DashboardP2P = () => {
                 ))}
               </div>
 
-              {Number(smallOrderAmount) < 30 || Number(smallOrderAmount) > 50000 ? (
+              {!isSmallOrderAmountValid ? (
                 <p className="rounded-lg border border-amber-800 bg-amber-950/40 p-3 text-xs text-amber-200" role="alert">
-                  El monto debe estar entre S/ 30 y S/ 50,000.
+                  El monto debe estar entre S/ 30 y S/ 50.
                 </p>
               ) : null}
               {smallOrderScanError && (
@@ -1106,16 +1138,20 @@ const DashboardP2P = () => {
 
             <aside className={`h-fit rounded-xl border p-4 ${convenienceStatus.className}`}>
               <p className="text-[11px] font-black uppercase tracking-widest opacity-80">Semáforo de Conveniencia</p>
-              <p className="mt-2 text-lg font-black leading-tight">{convenienceStatus.label}</p>
+              <p className="mt-2 text-lg font-black leading-tight" aria-live="polite">{convenienceStatus.label}</p>
+              {smallOrderBestPair && (
+                <div className="mt-3 rounded-lg border border-current/20 bg-slate-950/40 p-3 text-xs">
+                  <p className="flex justify-between gap-2">
+                    <span>Compra #{smallOrderBestPair.buyPosition}</span>
+                    <strong className="font-mono">S/ {price(smallOrderBestPair.buyPrice)}</strong>
+                  </p>
+                  <p className="mt-1 flex justify-between gap-2">
+                    <span>Venta #{smallOrderBestPair.sellPosition}</span>
+                    <strong className="font-mono">S/ {price(smallOrderBestPair.sellPrice)}</strong>
+                  </p>
+                </div>
+              )}
               <div className="mt-4 space-y-2 text-xs">
-                <p className="flex justify-between gap-2">
-                  <span>Mejor compra</span>
-                  <strong className="font-mono">{hasSmallOrderMarket ? `S/ ${price(smallOrderBuyPrice)}` : '—'}</strong>
-                </p>
-                <p className="flex justify-between gap-2">
-                  <span>Mejor venta</span>
-                  <strong className="font-mono">{hasSmallOrderMarket ? `S/ ${price(smallOrderSellPrice)}` : '—'}</strong>
-                </p>
                 <p className="flex justify-between gap-2">
                   <span>Spread bruto</span>
                   <strong>{smallOrderGrossSpreadPct === null ? '—' : `${smallOrderGrossSpreadPct.toFixed(3)}%`}</strong>
@@ -1125,55 +1161,74 @@ const DashboardP2P = () => {
                   <strong>{smallOrderNetSpreadPct === null ? '—' : `${smallOrderNetSpreadPct.toFixed(3)}%`}</strong>
                 </p>
                 <p className="flex justify-between gap-2">
-                  <span>Neto estimado / USDT</span>
-                  <strong>{smallOrderNetPerUsdt === null ? '—' : `S/ ${smallOrderNetPerUsdt.toFixed(3)}`}</strong>
+                  <span>Neto / USDT</span>
+                  <strong>{smallOrderNetPerUsdt === null ? '—' : `S/ ${smallOrderNetPerUsdt.toFixed(4)}`}</strong>
                 </p>
                 <p className="flex justify-between gap-2 border-t border-current/20 pt-2">
-                  <span>Ganancia neta · S/ {money(capitalVuelta)}</span>
-                  <strong>{smallOrderNetProfit === null ? '—' : `S/ ${money(smallOrderNetProfit)}`}</strong>
+                  <span>Neto estimado · vuelta S/ 300</span>
+                  <strong>{smallOrderNetProfitDisplay}</strong>
                 </p>
               </div>
               <p className="mt-3 text-[10px] opacity-70">
-                Verde: ≥ S/ 0.030/USDT · Amarillo: S/ 0.018–0.029 · Rojo: &lt; S/ 0.018.
+                Comisión Maker total 0.50% · se evalúan hasta 100 combinaciones del Top 10.
               </p>
-              <button
-                type="button"
-                onClick={analyzeP2PWithAI}
-                disabled={!smallOrderScan || smallOrderScanLoading || aiAnalysisLoading}
-                className="mt-4 w-full rounded-lg bg-cyan-700 px-3 py-2 text-xs font-bold text-white hover:bg-cyan-600 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                {aiAnalysisLoading ? 'Analizando con Gemini…' : 'Analizar con IA'}
-              </button>
-              {aiAnalysisError && (
-                <p className="mt-2 rounded-lg border border-red-900 bg-red-950/60 p-2 text-xs text-red-200" role="alert">
-                  {aiAnalysisError}
-                </p>
-              )}
-              {aiRecommendation && (
-                <div className="mt-3 rounded-lg border border-slate-700 bg-slate-950/80 p-3 text-slate-200" aria-live="polite">
-                  <p className="text-[10px] font-black uppercase tracking-wider text-cyan-300">Recomendación de Gemini</p>
-                  <p className="mt-1 text-sm font-extrabold text-white">{aiRecommendation.accion.replace(/_/g, ' ')}</p>
-                  <div className="mt-2 space-y-1 text-xs">
-                    <p className="flex justify-between gap-2">
-                      <span>Compra · primera hoja</span>
-                      <strong className="font-mono">S/ {price(aiRecommendation.precio_compra_sugerido)}</strong>
-                    </p>
-                    <p className="flex justify-between gap-2">
-                      <span>Venta · primera hoja</span>
-                      <strong className="font-mono">S/ {price(aiRecommendation.precio_venta_sugerido)}</strong>
-                    </p>
-                    <p className="flex justify-between gap-2">
-                      <span>Posición estimada</span>
-                      <strong>Compra #{aiRecommendation.posicion_estimada_compra} · Venta #{aiRecommendation.posicion_estimada_venta}</strong>
-                    </p>
-                    <p className="flex justify-between gap-2 border-t border-slate-800 pt-1.5">
-                      <span>Neto · vuelta S/ {money(aiRecommendation.capital_vuelta)}</span>
-                      <strong>S/ {money(aiRecommendation.ganancia_neta_vuelta)}</strong>
-                    </p>
-                  </div>
-                  <p className="mt-2 text-xs leading-relaxed text-slate-300">{aiRecommendation.razon}</p>
+              <section className="mt-4 rounded-lg border border-cyan-900/70 bg-slate-950/80 p-3 text-slate-200" aria-live="polite">
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-[10px] font-black uppercase tracking-wider text-cyan-300">Corroboración IA · Gemini</p>
+                  <button
+                    type="button"
+                    onClick={analyzeP2PWithAI}
+                    disabled={!smallOrderScanMatchesFilters || Boolean(smallOrderScan?.stale) || aiAnalysisLoading}
+                    className="shrink-0 rounded-md border border-slate-700 px-2 py-1 text-[10px] font-bold text-slate-300 hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {aiAnalysisLoading ? 'Analizando…' : 'Recalcular IA'}
+                  </button>
                 </div>
-              )}
+                <p className="mt-1 text-[10px] text-slate-500">Automática al cargar o cambiar el mejor par · cooldown 60 s</p>
+                {aiAnalysisLoading && (
+                  <p className="mt-2 text-xs text-cyan-200">Gemini está corroborando el Top 10…</p>
+                )}
+                {aiAnalysisError && (
+                  <p className="mt-2 rounded-lg border border-red-900 bg-red-950/60 p-2 text-xs text-red-200" role="alert">
+                    {aiAnalysisError}
+                  </p>
+                )}
+                {aiRecommendation ? (
+                  <div className="mt-2 border-t border-slate-800 pt-2">
+                    {aiRecommendation.analysis_key !== autoAiAnalysisKey && (
+                      <p className="mb-1 text-[10px] font-semibold text-amber-300">
+                        Último análisis; esperando cooldown para corroborar el par actual.
+                      </p>
+                    )}
+                    <p className="mt-1 text-sm font-extrabold text-white">{aiRecommendation.accion.replace(/_/g, ' ')}</p>
+                    <div className="mt-2 space-y-1 text-xs">
+                      <p className="flex justify-between gap-2">
+                        <span>Compra · primera hoja</span>
+                        <strong className="font-mono">S/ {price(aiRecommendation.precio_compra_sugerido)}</strong>
+                      </p>
+                      <p className="flex justify-between gap-2">
+                        <span>Venta · primera hoja</span>
+                        <strong className="font-mono">S/ {price(aiRecommendation.precio_venta_sugerido)}</strong>
+                      </p>
+                      <p className="flex justify-between gap-2">
+                        <span>Posición estimada</span>
+                        <strong>Compra #{aiRecommendation.posicion_estimada_compra} · Venta #{aiRecommendation.posicion_estimada_venta}</strong>
+                      </p>
+                      <p className="flex justify-between gap-2 border-t border-slate-800 pt-1.5">
+                        <span>Neto · vuelta S/ {money(aiRecommendation.capital_vuelta)}</span>
+                        <strong>S/ {money(aiRecommendation.ganancia_neta_vuelta)}</strong>
+                      </p>
+                    </div>
+                    <p className="mt-2 text-xs leading-relaxed text-slate-300">{aiRecommendation.razon}</p>
+                  </div>
+                ) : !aiAnalysisLoading && !aiAnalysisError ? (
+                  <p className="mt-2 text-xs text-slate-400">
+                    {smallOrderScanReadyForAI
+                      ? 'Esperando la corroboración automática del mejor par.'
+                      : 'Esperando el escaneo vigente para el monto y filtros seleccionados.'}
+                  </p>
+                ) : null}
+              </section>
             </aside>
           </div>
         </section>
