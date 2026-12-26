@@ -169,6 +169,7 @@ const DashboardP2P = () => {
   const [pageError, setPageError] = useState('');
   const [syncing, setSyncing] = useState(false);
   const [syncMessage, setSyncMessage] = useState('');
+  const syncInFlightRef = useRef(false);
   const [balanceDrafts, setBalanceDrafts] = useState(
     Object.fromEntries(BANKS.map(bank => [bank, '0.00'])),
   );
@@ -492,28 +493,49 @@ const DashboardP2P = () => {
 
   useEffect(() => {
     let active = true;
-    refreshDashboardData().catch(error => {
-      if (active) setPageError(error.message);
-    });
+    const synchronizeBinance = async () => {
+      let syncPromise = syncInFlightRef.current;
+      if (!syncPromise) {
+        setSyncing(true);
+        setPageError('');
+        syncPromise = (async () => {
+          try {
+            await requestJson(`${API_URL}/binance/sincronizar`, { method: 'POST' });
+            await refreshDashboardData();
+            return { success: true };
+          } catch (error) {
+            return { success: false, error };
+          } finally {
+            syncInFlightRef.current = null;
+          }
+        })();
+        syncInFlightRef.current = syncPromise;
+      }
+
+      const result = await syncPromise;
+      if (!active) return;
+      setSyncing(false);
+      if (!result.success) {
+        setPageError(result.error.message);
+        return;
+      }
+
+      const time = new Date().toLocaleTimeString('es-PE', {
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hour12: false,
+      });
+      setSyncMessage(`Auto-sync: ${time}`);
+    };
+
+    synchronizeBinance();
+    const timer = window.setInterval(synchronizeBinance, 60000);
     return () => {
       active = false;
+      window.clearInterval(timer);
     };
   }, []);
-
-  const syncBinance = async () => {
-    setSyncing(true);
-    setSyncMessage('');
-    setPageError('');
-    try {
-      const result = await requestJson(`${API_URL}/binance/sincronizar`, { method: 'POST' });
-      setSyncMessage(`Sincronización completada: ${result.sincronizados} órdenes.`);
-      await refreshDashboardData();
-    } catch (error) {
-      setPageError(error.message);
-    } finally {
-      setSyncing(false);
-    }
-  };
 
   const saveInitialBalance = async bank => {
     const amount = Number(balanceDrafts[bank]);
@@ -851,14 +873,9 @@ const DashboardP2P = () => {
             <p className="mt-1 text-xs text-slate-400">Radar de mercado y liquidez bancaria en tiempo real</p>
           </div>
           <div className="flex items-center gap-2">
-            {syncMessage && <span className="hidden text-sm text-green-300 sm:inline">{syncMessage}</span>}
-            <button
-              onClick={syncBinance}
-              disabled={syncing}
-              className="rounded-lg bg-yellow-400 px-4 py-2 text-sm font-bold text-slate-950 transition hover:bg-yellow-300 disabled:opacity-60"
-            >
-              {syncing ? 'Sincronizando...' : 'Sincronizar Binance'}
-            </button>
+            <span className="text-xs text-slate-400" role="status" aria-live="polite">
+              {syncing ? 'Sincronizando...' : syncMessage || 'Auto-sync activo'}
+            </span>
             <a href={`${API_URL}/reporte/exportar-csv`} className="rounded-lg bg-slate-800 px-3 py-2 text-sm font-semibold hover:bg-slate-700">
               Exportar
             </a>
@@ -866,7 +883,6 @@ const DashboardP2P = () => {
         </header>
 
         {pageError && <p className="mb-4 rounded-lg border border-red-900 bg-red-950/50 p-3 text-sm text-red-200" role="alert">{pageError}</p>}
-        {syncMessage && <p className="mb-4 rounded-lg border border-green-900 bg-green-950/40 p-3 text-sm text-green-200 sm:hidden">{syncMessage}</p>}
 
         <section className={`mb-5 rounded-2xl border p-4 shadow-xl ${isWaiting ? 'border-amber-700/70 bg-gradient-to-br from-amber-950/50 to-slate-900' : 'border-green-700/70 bg-gradient-to-br from-green-950/50 to-slate-900'}`}>
           <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
