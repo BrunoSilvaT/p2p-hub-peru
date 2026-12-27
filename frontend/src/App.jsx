@@ -27,7 +27,6 @@ const EMPTY_SUMMARY = {
 const PROTECTED_AD_STORAGE_KEY = 'p2p-hub-protected-ad';
 const RADAR_FILTERS_STORAGE_KEY = 'p2p-hub-radar-filters';
 const ORDER_CHANNELS_STORAGE_KEY = 'p2p-hub-order-channels';
-const INITIAL_BALANCES_STORAGE_KEY = 'p2p-hub-initial-balances-set';
 const DEFAULT_RADAR_FILTERS = { min_yape: 100, min_bancos: 1000 };
 const PROTECTED_ASSETS = ['USDT', 'USDC'];
 const PROTECTED_TYPES = ['COMPRA', 'VENTA'];
@@ -237,6 +236,13 @@ function calculateOrderAccounting(orders, channels, liquidity) {
   return { flows, realizedProfit: missingPurchaseCost ? null : realizedProfit, unassignedOrders };
 }
 
+function getChannelStatus(flow, initialBalance) {
+  const hasInitial = Number(initialBalance) > 0;
+  const amount = flow ? flow.entries - flow.exits + (hasInitial ? flow.initial : 0) : null;
+  const low = hasInitial && amount !== null && Math.abs(amount) >= 0.005 && amount < 1500;
+  return { hasInitial, amount, low };
+}
+
 const money = value => Number(value || 0).toLocaleString('es-PE', {
   minimumFractionDigits: 2,
   maximumFractionDigits: 2,
@@ -413,7 +419,6 @@ const DashboardP2P = () => {
   const [allOrders, setAllOrders] = useState(null);
   const [orderHistoryError, setOrderHistoryError] = useState('');
   const [orderChannels, setOrderChannels] = useState({});
-  const [initialBalancesSet, setInitialBalancesSet] = useState({});
   const [localSettingsReady, setLocalSettingsReady] = useState(false);
   const [localSettingsError, setLocalSettingsError] = useState('');
   const [pageError, setPageError] = useState('');
@@ -625,7 +630,6 @@ const DashboardP2P = () => {
   useEffect(() => {
     try {
       setOrderChannels(readLocalObject(ORDER_CHANNELS_STORAGE_KEY));
-      setInitialBalancesSet(readLocalObject(INITIAL_BALANCES_STORAGE_KEY));
       setLocalSettingsReady(true);
     } catch (error) {
       setLocalSettingsError(`No se pudieron leer las preferencias locales: ${error.message}`);
@@ -875,15 +879,6 @@ const DashboardP2P = () => {
         ...current,
         [bank]: Number(updated.saldo_inicial).toFixed(2),
       }));
-      if (localSettingsReady) {
-        try {
-          const next = { ...initialBalancesSet, [bank]: true };
-          window.localStorage.setItem(INITIAL_BALANCES_STORAGE_KEY, JSON.stringify(next));
-          setInitialBalancesSet(next);
-        } catch (error) {
-          setPageError(`El saldo se guardó, pero no se pudo registrar la preferencia local: ${error.message}`);
-        }
-      }
     } catch (error) {
       setPageError(error.message);
     } finally {
@@ -2032,10 +2027,10 @@ const DashboardP2P = () => {
             </button>
           </div>
           <p className="mb-2 text-xs text-slate-400">
-            Muestra entradas (ventas) menos salidas (compras). Ingresa tu saldo inicial en la caja &apos;0.00&apos; + OK para ver tu saldo real.
+            Flujo automático: entradas (ventas) menos salidas (compras). Puedes agregar un saldo inicial si lo deseas.
           </p>
           <p className="mb-2 text-[10px] text-slate-500">
-            Reasignaciones guardadas solo en este navegador; el saldo mostrado también descuenta el ITF registrado.
+            Reasignaciones guardadas solo en este navegador. El ITF se muestra por separado y no se descuenta del flujo.
           </p>
           {(orderHistoryError || localSettingsError || orderAccountingError) && (
             <p className="mb-2 text-xs text-red-300" role="alert">
@@ -2052,9 +2047,7 @@ const DashboardP2P = () => {
               {BANKS.map(bank => {
                 const balance = liquidity.find(item => item.banco === bank) || EMPTY_LIQUIDITY.find(item => item.banco === bank);
                 const flow = orderAccounting?.flows[bank];
-                const currentBalance = flow ? flow.initial + flow.entries - flow.exits - flow.itf : null;
-                const hasInitial = Number(balance.saldo_inicial) !== 0 || Boolean(initialBalancesSet[bank]);
-                const low = hasInitial && currentBalance !== null && currentBalance < 1500;
+                const { hasInitial, amount, low } = getChannelStatus(flow, balance.saldo_inicial);
                 return (
                   <article
                     key={bank}
@@ -2066,18 +2059,25 @@ const DashboardP2P = () => {
                         {bank}
                       </a>
                     </h3>
-                    <p className="mt-1 truncate font-mono text-lg font-bold sm:text-xl">
-                      {currentBalance === null ? '—' : `S/ ${money(currentBalance)}`}
+                    <p className="mt-1 text-[10px] font-semibold text-slate-400">
+                      {hasInitial ? 'Saldo' : 'Flujo neto'}
+                    </p>
+                    <p className="truncate font-mono text-lg font-bold sm:text-xl">
+                      {amount === null ? '—' : `S/ ${money(amount)}`}
                     </p>
                     <p className="mt-1 text-[10px] text-slate-400">
                       Entradas: {flow ? `S/ ${money(flow.entries)}` : '—'} | Salidas: {flow ? `S/ ${money(flow.exits)}` : '—'}
                     </p>
-                    <div className="mt-2 flex items-center justify-between gap-2">
-                      <p className="whitespace-nowrap text-[10px] text-slate-400 sm:text-xs">
-                        ITF {flow ? `S/ ${money(flow.itf)}` : '—'}
-                      </p>
-                      <div className="flex shrink-0 items-center gap-1">
+                    <p className="mt-2 text-[10px] text-slate-500">
+                      ITF registrado: {flow ? `S/ ${money(flow.itf)}` : '—'}
+                    </p>
+                    <div className="mt-2">
+                      <label htmlFor={`initial-balance-${bank}`} className="mb-1 block text-[10px] text-slate-500">
+                        Saldo inicial opcional
+                      </label>
+                      <div className="flex items-center gap-1">
                         <input
+                          id={`initial-balance-${bank}`}
                           type="number"
                           min="0"
                           step="0.01"
@@ -2099,9 +2099,7 @@ const DashboardP2P = () => {
                         </button>
                       </div>
                     </div>
-                    {!hasInitial
-                      ? <p className="mt-1 text-[10px] leading-tight text-slate-500">Sin saldo inicial</p>
-                      : low && <p className="mt-1 text-[10px] leading-tight text-amber-300">Rebalancear</p>}
+                    {low && <p className="mt-1 text-[10px] leading-tight text-amber-300">Rebalancear</p>}
                   </article>
                 );
               })}
