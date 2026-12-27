@@ -8,12 +8,6 @@ const BANK_WEB_URLS = {
   BBVA: 'https://www.bbva.pe/',
   Yape: 'https://www.yape.com.pe/',
 };
-const EMPTY_LIQUIDITY = BANKS.map(banco => ({
-  banco,
-  saldo_inicial: 0,
-  saldo_disponible: 0,
-  itf_acumulado: 0,
-}));
 const EMPTY_SUMMARY = {
   volumen_total_pen: 0,
   ganancia_neta_imponible: 0,
@@ -178,12 +172,11 @@ function automaticOrderBank(method) {
   return null;
 }
 
-function calculateOrderAccounting(orders, channels, liquidity) {
+function calculateOrderAccounting(orders, channels) {
   const flows = Object.fromEntries(BANKS.map(bank => [bank, {
     entries: 0,
     exits: 0,
     itf: 0,
-    initial: Number(liquidity.find(item => item.banco === bank)?.saldo_inicial || 0),
   }]));
   const completed = orders.filter(order => (
     ['4', 'COMPLETED', 'SUCCESS', 'FINISHED'].includes(String(order.estado).toUpperCase())
@@ -234,13 +227,6 @@ function calculateOrderAccounting(orders, channels, liquidity) {
     }
   });
   return { flows, realizedProfit: missingPurchaseCost ? null : realizedProfit, unassignedOrders };
-}
-
-function getChannelStatus(flow, initialBalance) {
-  const hasInitial = Number(initialBalance) > 0;
-  const amount = flow ? flow.entries - flow.exits + (hasInitial ? flow.initial : 0) : null;
-  const low = hasInitial && amount !== null && Math.abs(amount) >= 0.005 && amount < 1500;
-  return { hasInitial, amount, low };
 }
 
 const money = value => Number(value || 0).toLocaleString('es-PE', {
@@ -415,7 +401,6 @@ const DashboardP2P = () => {
   const [audioMessage, setAudioMessage] = useState('');
   const [summary, setSummary] = useState(EMPTY_SUMMARY);
   const [summaryLoaded, setSummaryLoaded] = useState(false);
-  const [liquidity, setLiquidity] = useState(EMPTY_LIQUIDITY);
   const [allOrders, setAllOrders] = useState(null);
   const [orderHistoryError, setOrderHistoryError] = useState('');
   const [orderChannels, setOrderChannels] = useState({});
@@ -427,10 +412,6 @@ const DashboardP2P = () => {
   const syncInFlightRef = useRef(false);
   const [minimumProfitTarget, setMinimumProfitTarget] = useState('0.30');
   const [targetSellPrice, setTargetSellPrice] = useState('3.520');
-  const [balanceDrafts, setBalanceDrafts] = useState(
-    Object.fromEntries(BANKS.map(bank => [bank, '0.00'])),
-  );
-  const [savingBalance, setSavingBalance] = useState(false);
   const [copyMessage, setCopyMessage] = useState('');
   const [protectedAds, setProtectedAds] = useState(readProtectedAd);
   const [protectedAdDrafts, setProtectedAdDrafts] = useState({
@@ -606,16 +587,9 @@ const DashboardP2P = () => {
   };
 
   const refreshDashboardData = async () => {
-    const [nextSummary, nextLiquidity] = await Promise.all([
-      requestJson(`${API_URL}/resumen-real`),
-      requestJson(`${API_URL}/bancos/liquidez`),
-    ]);
+    const nextSummary = await requestJson(`${API_URL}/resumen-real`);
     setSummary(nextSummary);
     setSummaryLoaded(true);
-    setLiquidity(nextLiquidity);
-    setBalanceDrafts(Object.fromEntries(
-      nextLiquidity.map(item => [item.banco, Number(item.saldo_inicial || 0).toFixed(2)]),
-    ));
     setPageError('');
     try {
       const history = await requestOrderHistory();
@@ -859,32 +833,6 @@ const DashboardP2P = () => {
       window.clearInterval(timer);
     };
   }, []);
-
-  const saveInitialBalance = async bank => {
-    const amount = Number(balanceDrafts[bank]);
-    if (!Number.isFinite(amount) || amount < 0) {
-      setPageError('Ingresa un saldo inicial válido y no negativo.');
-      return;
-    }
-    setSavingBalance(true);
-    setPageError('');
-    try {
-      const updated = await requestJson(`${API_URL}/bancos/saldo-inicial`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ banco: bank, saldo_inicial: amount }),
-      });
-      setLiquidity(current => current.map(item => item.banco === bank ? updated : item));
-      setBalanceDrafts(current => ({
-        ...current,
-        [bank]: Number(updated.saldo_inicial).toFixed(2),
-      }));
-    } catch (error) {
-      setPageError(error.message);
-    } finally {
-      setSavingBalance(false);
-    }
-  };
 
   const setOrderChannel = (orderId, bank) => {
     const next = { ...orderChannels };
@@ -1138,7 +1086,7 @@ const DashboardP2P = () => {
   let orderAccountingError = '';
   if (allOrders && localSettingsReady) {
     try {
-      orderAccounting = calculateOrderAccounting(allOrders, orderChannels, liquidity);
+      orderAccounting = calculateOrderAccounting(allOrders, orderChannels);
     } catch (error) {
       orderAccountingError = error.message;
     }
@@ -2027,10 +1975,7 @@ const DashboardP2P = () => {
             </button>
           </div>
           <p className="mb-2 text-xs text-slate-400">
-            Entradas (ventas) y salidas (compras) de las órdenes sincronizadas. Agrega un saldo inicial para mostrar el saldo.
-          </p>
-          <p className="mb-2 text-[10px] text-slate-500">
-            Reasignaciones guardadas solo en este navegador. El ITF se muestra por separado y no se descuenta del saldo.
+            Movimientos automáticos de órdenes completadas. Reasigna el canal real en la tabla si pagaste por otro banco; los cambios se guardan en este navegador.
           </p>
           {(orderHistoryError || localSettingsError || orderAccountingError) && (
             <p className="mb-2 text-xs text-red-300" role="alert">
@@ -2045,63 +1990,27 @@ const DashboardP2P = () => {
           <div style={{ overflowX: 'auto' }}>
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: '12px', minWidth: '680px' }}>
               {BANKS.map(bank => {
-                const balance = liquidity.find(item => item.banco === bank) || EMPTY_LIQUIDITY.find(item => item.banco === bank);
                 const flow = orderAccounting?.flows[bank];
-                const { hasInitial, amount, low } = getChannelStatus(flow, balance.saldo_inicial);
                 return (
                   <article
                     key={bank}
                     style={{ padding: '12px' }}
-                    className={`min-w-0 rounded-xl border ${low ? 'border-amber-700/70 bg-amber-950/20' : 'border-slate-800 bg-slate-900'}`}
+                    className="min-w-0 rounded-xl border border-slate-800 bg-slate-900"
                   >
                     <h3 className="truncate text-xs font-bold sm:text-sm">
                       <a href={BANK_WEB_URLS[bank]} target="_blank" rel="noopener noreferrer" className="hover:text-sky-300 hover:underline">
                         {bank}
                       </a>
                     </h3>
-                    {hasInitial && (
-                      <>
-                        <p className="mt-1 text-[10px] font-semibold text-slate-400">Saldo</p>
-                        <p className="truncate font-mono text-lg font-bold sm:text-xl">
-                          {amount === null ? '—' : `S/ ${money(amount)}`}
-                        </p>
-                      </>
-                    )}
                     <p className="mt-1 text-[10px] text-slate-400">
-                      Entradas: {flow ? `S/ ${money(flow.entries)}` : '—'} | Salidas: {flow ? `S/ ${money(flow.exits)}` : '—'}
+                      Entradas: {flow ? `S/ ${money(flow.entries)}` : '—'}
                     </p>
-                    <p className="mt-2 text-[10px] text-slate-500">
-                      ITF: {flow ? `S/ ${money(flow.itf)}` : '—'}
+                    <p className="mt-1 text-[10px] text-slate-400">
+                      Salidas: {flow ? `S/ ${money(flow.exits)}` : '—'}
                     </p>
-                    <div className="mt-2">
-                      <label htmlFor={`initial-balance-${bank}`} className="mb-1 block text-[10px] text-slate-500">
-                        Saldo inicial opcional
-                      </label>
-                      <div className="flex items-center gap-1">
-                        <input
-                          id={`initial-balance-${bank}`}
-                          type="number"
-                          min="0"
-                          step="0.01"
-                          value={balanceDrafts[bank] ?? '0.00'}
-                          onChange={event => setBalanceDrafts(current => ({
-                            ...current,
-                            [bank]: event.target.value,
-                          }))}
-                          aria-label={`Saldo inicial de ${bank}`}
-                          style={{ width: '90px' }}
-                          className="rounded border border-slate-700 bg-slate-950 px-1.5 py-1 text-xs"
-                        />
-                        <button
-                          onClick={() => saveInitialBalance(bank)}
-                          disabled={savingBalance}
-                          className="rounded bg-green-700 px-2 py-1 text-xs font-bold hover:bg-green-600 disabled:opacity-50"
-                        >
-                          {savingBalance ? '...' : 'OK'}
-                        </button>
-                      </div>
-                    </div>
-                    {low && <p className="mt-1 text-[10px] leading-tight text-amber-300">Rebalancear</p>}
+                    <p className="mt-1 text-[10px] text-slate-500">
+                      ITF registrado: {flow ? `S/ ${money(flow.itf)}` : '—'}
+                    </p>
                   </article>
                 );
               })}
