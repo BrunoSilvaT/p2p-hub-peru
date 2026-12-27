@@ -1099,10 +1099,6 @@ const DashboardP2P = () => {
   const usdcRound = usdcStore?.available
     ? calculateMakerRound(usdcStore.buy_price, usdcStore.sell_price)
     : null;
-  const thirdStore = passiveStores.third;
-  const thirdRound = thirdStore?.available
-    ? calculateMakerRound(thirdStore.buy_price, thirdStore.sell_price)
-    : null;
   const smallOrderGrossPerUsdt = smallOrderBestPair
     ? smallOrderBestPair.sellPrice - smallOrderBestPair.buyPrice
     : null;
@@ -1383,8 +1379,7 @@ const DashboardP2P = () => {
                         }))}
                         disabled={fixedPrice !== null}
                         aria-label={`Precio protegido de ${tipo.toLowerCase()} ${asset}`}
-                        style={{ width: '90px' }}
-                        className="rounded border border-slate-700 bg-slate-950 px-1.5 py-1 text-xs text-slate-200 placeholder:text-slate-600 disabled:opacity-70"
+                        className="min-w-0 w-20 flex-1 rounded border border-slate-700 bg-slate-950 px-1.5 py-1 text-xs text-slate-200 placeholder:text-slate-600 disabled:opacity-70"
                       />
                       <button
                         type="button"
@@ -1589,37 +1584,8 @@ const DashboardP2P = () => {
                     </div>
                   </article>
 
-                  <article className="flex min-h-36 min-w-0 flex-col justify-between rounded-xl border border-fuchsia-800/70 bg-slate-950/70 p-3">
-                    <div>
-                      <p className="text-xs font-bold uppercase tracking-wider text-fuchsia-300">FDUSD / DAI · 3RA MONEDA</p>
-                      {thirdRound ? (
-                        <div className="mt-3 space-y-1.5 text-xs">
-                          <p className="text-[10px] text-slate-500">Activo: {thirdStore.asset || '—'}</p>
-                          <p className="flex justify-between gap-2">
-                            <span>Compra · {thirdStore.buy_bank || 'Banco —'}</span>
-                            <strong className="font-mono">S/ {price(thirdRound.buyPrice)}</strong>
-                          </p>
-                          <p className="flex justify-between gap-2">
-                            <span>Venta · {thirdStore.sell_bank || 'Banco —'}</span>
-                            <strong className="font-mono">S/ {price(thirdRound.sellPrice)}</strong>
-                          </p>
-                          <p className="flex justify-between gap-2 border-t border-slate-800 pt-1.5">
-                            <span>Neto · vuelta S/ 300</span>
-                            <strong className={thirdRound.netProfit > 0 ? 'text-green-300' : 'text-red-300'}>
-                              {thirdRound.netProfit > 0 ? '+' : ''}S/ {money(thirdRound.netProfit)}
-                            </strong>
-                          </p>
-                        </div>
-                      ) : (
-                        <p className="mt-3 text-xs text-slate-400">Sin liquidez válida en PEN.</p>
-                      )}
-                    </div>
-                  </article>
-                  {bestAlertCard}
-                </div>
-
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                   {protectedAdsCard}
+                  {bestAlertCard}
                 </div>
 
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
@@ -1750,6 +1716,8 @@ const DashboardP2P = () => {
                 {[
                   ['SELL', 'Competencia Compra (SELL)'],
                   ['BUY', 'Competencia Venta (BUY)'],
+                  ['FLOW', 'Flujo por Canal (Soles)'],
+                  ['ORDERS', 'Últimas Órdenes'],
                 ].map(([side, label]) => (
                   <button
                     key={side}
@@ -1763,6 +1731,8 @@ const DashboardP2P = () => {
                 ))}
               </div>
 
+              {['SELL', 'BUY'].includes(smallOrderSide) && (
+                <>
               {!isSmallOrderAmountValid ? (
                 <p className="rounded-lg border border-amber-800 bg-amber-950/40 p-3 text-xs text-amber-200" role="alert">
                   El monto debe estar entre S/ 30 y S/ 50.
@@ -1826,6 +1796,172 @@ const DashboardP2P = () => {
                   </tbody>
                 </table>
               </div>
+                </>
+              )}
+              {smallOrderSide === 'FLOW' && (
+                <>
+                  <section>
+                    <div className="mb-2 flex items-center justify-between">
+                      <h2 className="text-sm font-bold uppercase tracking-wider text-slate-300">Flujo por canal (Soles)</h2>
+                      <button
+                        onClick={() => refreshDashboardData().catch(error => setPageError(error.message))}
+                        className="text-xs text-slate-400 hover:text-white"
+                      >
+                        Actualizar
+                      </button>
+                    </div>
+                    <p className="mb-2 text-xs text-slate-400">
+                      Movimientos automáticos de órdenes completadas. Reasigna el canal real en la tabla si pagaste por otro banco; los cambios se guardan en este navegador.
+                    </p>
+                    <p className="mb-2 text-[10px] text-slate-500">
+                      Las ventas cobradas son acumuladas, no el saldo bancario. El neto USDT por canal no descuenta posibles comisiones en USDT y puede diferir del inventario real en Binance, especialmente si compras y vendes por canales distintos.
+                    </p>
+                    {(orderHistoryError || localSettingsError || orderAccountingError) && (
+                      <p className="mb-2 text-xs text-red-300" role="alert">
+                        {orderHistoryError || localSettingsError || orderAccountingError}
+                      </p>
+                    )}
+                    {orderAccounting?.unassignedOrders > 0 && (
+                      <p className="mb-2 text-xs text-amber-300" role="status">
+                        {orderAccounting.unassignedOrders} órdenes cerradas sin canal reconocido no están incluidas en los flujos.
+                      </p>
+                    )}
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 2xl:grid-cols-4">
+                      {BANKS.map(bank => {
+                        const flow = orderAccounting?.flows[bank];
+                        const netUsdt = flow && Math.abs(flow.usdtNet) < 1e-8 ? 0 : flow?.usdtNet;
+                        const estimatedPen = netUsdt > 0 && hasInventoryCost ? netUsdt * inventoryCost : null;
+                        return (
+                          <article key={bank} className="min-w-0 rounded-xl border border-slate-800 bg-slate-900 p-3">
+                            <h3 className="truncate text-xs font-bold sm:text-sm">
+                              <a href={BANK_WEB_URLS[bank]} target="_blank" rel="noopener noreferrer" className="hover:text-sky-300 hover:underline">
+                                {bank}
+                              </a>
+                            </h3>
+                            <div className="mt-2 grid grid-cols-2 gap-1.5">
+                              <div className="min-w-0 rounded-lg bg-green-950/30 p-2">
+                                <p className="text-[10px] font-bold text-green-300">En {bank}</p>
+                                <p className="mt-1 break-words font-mono text-xs font-bold text-slate-100">
+                                  {flow ? `S/ ${money(flow.entries)}` : '—'}
+                                </p>
+                                <p className="mt-1 text-[9px] text-slate-400">Ventas cobradas acumuladas</p>
+                              </div>
+                              <div className="min-w-0 rounded-lg bg-cyan-950/30 p-2">
+                                <p className="text-[10px] font-bold text-cyan-300">En Binance</p>
+                                <p className="mt-1 break-words font-mono text-xs font-bold text-slate-100">
+                                  {netUsdt == null ? '—' : `${netUsdt.toLocaleString('es-PE', {
+                                    minimumFractionDigits: 2,
+                                    maximumFractionDigits: 8,
+                                  })} USDT`}
+                                </p>
+                                <p className="mt-1 text-[9px] text-slate-400">
+                                  {netUsdt < 0 ? 'Neto vendido por canal' : 'Neto por canal'}
+                                </p>
+                                {estimatedPen !== null && (
+                                  <p className="text-[9px] text-slate-400">~S/ {money(estimatedPen)} · costo promedio</p>
+                                )}
+                                {netUsdt > 0 && estimatedPen === null && (
+                                  <p className="text-[9px] text-slate-400">Costo promedio no disponible</p>
+                                )}
+                              </div>
+                            </div>
+                            <p className="mt-1 text-[10px] text-slate-400">Entradas: {flow ? `S/ ${money(flow.entries)}` : '—'}</p>
+                            <p className="mt-1 text-[10px] text-slate-400">Salidas: {flow ? `S/ ${money(flow.exits)}` : '—'}</p>
+                            <p className="mt-1 text-[10px] text-slate-500">ITF registrado: {flow ? `S/ ${money(flow.itf)}` : '—'}</p>
+                          </article>
+                        );
+                      })}
+                    </div>
+                  </section>
+                  <section className="grid grid-cols-2 gap-3 2xl:grid-cols-4">
+                    {[
+                      ['Volumen real', summary.volumen_total_pen, 'text-white'],
+                      ['Ganancia neta', orderAccounting?.realizedProfit, orderAccounting?.realizedProfit < 0 ? 'text-rose-300' : 'text-green-300'],
+                      ['ITF acumulado', summary.itf_acumulado, 'text-rose-300'],
+                    ].map(([label, amount, color]) => (
+                      <article key={label} className="min-w-0 rounded-xl border border-slate-800 bg-slate-900 px-3 py-3">
+                        <p className="truncate text-[10px] uppercase tracking-wide text-slate-500 sm:text-xs">{label}</p>
+                        <p className={`mt-1 truncate font-mono text-sm font-bold sm:text-lg ${color}`}>{amount == null ? '—' : `S/ ${money(amount)}`}</p>
+                        {label === 'Ganancia neta' && (
+                          <>
+                            <p className="mt-1 text-[10px] text-slate-400">Solo órdenes cerradas (no incluye inventario)</p>
+                            <p className="text-[10px] text-slate-500">
+                              {orderAccounting && orderAccounting.realizedProfit === null
+                                ? 'No disponible: faltan compras para calcular el costo.'
+                                : 'Costo promedio al vender; Maker estimada 0.25% por lado.'}
+                            </p>
+                          </>
+                        )}
+                      </article>
+                    ))}
+                    <article className="min-w-0 rounded-xl border border-slate-800 bg-slate-900 px-3 py-3">
+                      <p className="truncate text-[10px] uppercase tracking-wide text-slate-500 sm:text-xs">Inventario USDT</p>
+                      <p className="mt-1 truncate font-mono text-sm font-bold text-cyan-300 sm:text-lg">
+                        {Number(summary.inventario_usdt_actual || 0).toFixed(2)} USDT
+                      </p>
+                      <p className="truncate text-[10px] text-slate-400 sm:text-xs">
+                        Costo promedio: S/ {price(summary.costo_promedio_inventario)} / USDT
+                      </p>
+                      <p className="mt-1 text-[10px] text-slate-500 sm:text-xs">
+                        Comprados: {Number(summary.usdt_comprados || 0).toFixed(2)} USDT
+                      </p>
+                      <p className="text-[10px] text-slate-500 sm:text-xs">
+                        Vendidos: {Number(summary.usdt_vendidos || 0).toFixed(2)} USDT
+                      </p>
+                    </article>
+                  </section>
+                </>
+              )}
+              {smallOrderSide === 'ORDERS' && (
+                <section className="overflow-hidden rounded-xl border border-slate-800 bg-slate-900">
+                  <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
+                    <h2 className="text-sm font-bold">Últimas órdenes sincronizadas</h2>
+                    <span className="text-xs text-slate-500">{summary.ultimas_ordenes.length} órdenes</span>
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-slate-800/70 text-slate-400">
+                        <tr>
+                          <th className="px-3 py-2">Orden</th>
+                          <th className="px-3 py-2">Fecha</th>
+                          <th className="px-3 py-2">Tipo</th>
+                          <th className="px-3 py-2">Monto (PEN)</th>
+                          <th className="px-3 py-2">USDT</th>
+                          <th className="px-3 py-2">Estado</th>
+                          <th className="px-3 py-2">Canal real</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {summary.ultimas_ordenes.map(order => (
+                          <tr key={order.id} className="border-t border-slate-800">
+                            <td className="max-w-32 truncate px-3 py-2 font-mono">{order.id}</td>
+                            <td className="whitespace-nowrap px-3 py-2">{order.fecha ? new Date(order.fecha).toLocaleString('es-PE') : '—'}</td>
+                            <td className="px-3 py-2">{order.tipo}</td>
+                            <td className="whitespace-nowrap px-3 py-2">S/ {money(order.monto_fiat)}</td>
+                            <td className="px-3 py-2">{Number(order.monto_crypto || 0).toLocaleString('es-PE')}</td>
+                            <td className="px-3 py-2">{order.estado}</td>
+                            <td className="px-3 py-2">
+                              <select
+                                aria-label={`Canal real de la orden ${order.id}`}
+                                value={BANKS.includes(orderChannels[order.id]) ? orderChannels[order.id] : 'Auto'}
+                                onChange={event => setOrderChannel(order.id, event.target.value)}
+                                disabled={!localSettingsReady}
+                                className="rounded border border-slate-700 bg-slate-950 px-1.5 py-1 text-xs text-slate-200 disabled:opacity-50"
+                              >
+                                <option value="Auto">Auto{automaticOrderBank(order.metodo_pago) ? ` (${automaticOrderBank(order.metodo_pago)})` : ''}</option>
+                                {BANKS.map(bank => <option key={bank} value={bank}>{bank}</option>)}
+                              </select>
+                            </td>
+                          </tr>
+                        ))}
+                        {summary.ultimas_ordenes.length === 0 && (
+                          <tr><td colSpan="7" className="px-3 py-6 text-center text-slate-500">Sin órdenes sincronizadas.</td></tr>
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </section>
+              )}
             </div>
 
             <aside className={`h-fit rounded-xl border p-4 ${convenienceStatus.className}`}>
@@ -2071,178 +2207,6 @@ const DashboardP2P = () => {
           )}
         </section>
 
-        <section className="mb-5">
-          <div className="mb-2 flex items-center justify-between">
-            <h2 className="text-sm font-bold uppercase tracking-wider text-slate-300">Flujo por canal (Soles)</h2>
-            <button
-              onClick={() => refreshDashboardData().catch(error => setPageError(error.message))}
-              className="text-xs text-slate-400 hover:text-white"
-            >
-              Actualizar
-            </button>
-          </div>
-          <p className="mb-2 text-xs text-slate-400">
-            Movimientos automáticos de órdenes completadas. Reasigna el canal real en la tabla si pagaste por otro banco; los cambios se guardan en este navegador.
-          </p>
-          <p className="mb-2 text-[10px] text-slate-500">
-            Las ventas cobradas son acumuladas, no el saldo bancario. El neto USDT por canal no descuenta posibles comisiones en USDT y puede diferir del inventario real en Binance, especialmente si compras y vendes por canales distintos.
-          </p>
-          {(orderHistoryError || localSettingsError || orderAccountingError) && (
-            <p className="mb-2 text-xs text-red-300" role="alert">
-              {orderHistoryError || localSettingsError || orderAccountingError}
-            </p>
-          )}
-          {orderAccounting?.unassignedOrders > 0 && (
-            <p className="mb-2 text-xs text-amber-300" role="status">
-              {orderAccounting.unassignedOrders} órdenes cerradas sin canal reconocido no están incluidas en los flujos.
-            </p>
-          )}
-          <div style={{ overflowX: 'auto' }}>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: '12px', minWidth: '680px' }}>
-              {BANKS.map(bank => {
-                const flow = orderAccounting?.flows[bank];
-                const netUsdt = flow && Math.abs(flow.usdtNet) < 1e-8 ? 0 : flow?.usdtNet;
-                const estimatedPen = netUsdt > 0 && hasInventoryCost ? netUsdt * inventoryCost : null;
-                return (
-                  <article
-                    key={bank}
-                    style={{ padding: '12px' }}
-                    className="min-w-0 rounded-xl border border-slate-800 bg-slate-900"
-                  >
-                    <h3 className="truncate text-xs font-bold sm:text-sm">
-                      <a href={BANK_WEB_URLS[bank]} target="_blank" rel="noopener noreferrer" className="hover:text-sky-300 hover:underline">
-                        {bank}
-                      </a>
-                    </h3>
-                    <div className="mt-2 grid grid-cols-2 gap-1.5">
-                      <div className="min-w-0 rounded-lg bg-green-950/30 p-2">
-                        <p className="text-[10px] font-bold text-green-300">En {bank}</p>
-                        <p className="mt-1 break-words font-mono text-xs font-bold text-slate-100">
-                          {flow ? `S/ ${money(flow.entries)}` : '—'}
-                        </p>
-                        <p className="mt-1 text-[9px] text-slate-400">Ventas cobradas acumuladas</p>
-                      </div>
-                      <div className="min-w-0 rounded-lg bg-cyan-950/30 p-2">
-                        <p className="text-[10px] font-bold text-cyan-300">En Binance</p>
-                        <p className="mt-1 break-words font-mono text-xs font-bold text-slate-100">
-                          {netUsdt == null ? '—' : `${netUsdt.toLocaleString('es-PE', {
-                            minimumFractionDigits: 2,
-                            maximumFractionDigits: 8,
-                          })} USDT`}
-                        </p>
-                        <p className="mt-1 text-[9px] text-slate-400">
-                          {netUsdt < 0 ? 'Neto vendido por canal' : 'Neto por canal'}
-                        </p>
-                        {estimatedPen !== null && (
-                          <p className="text-[9px] text-slate-400">~S/ {money(estimatedPen)} · costo promedio</p>
-                        )}
-                        {netUsdt > 0 && estimatedPen === null && (
-                          <p className="text-[9px] text-slate-400">Costo promedio no disponible</p>
-                        )}
-                      </div>
-                    </div>
-                    <p className="mt-1 text-[10px] text-slate-400">
-                      Entradas: {flow ? `S/ ${money(flow.entries)}` : '—'}
-                    </p>
-                    <p className="mt-1 text-[10px] text-slate-400">
-                      Salidas: {flow ? `S/ ${money(flow.exits)}` : '—'}
-                    </p>
-                    <p className="mt-1 text-[10px] text-slate-500">
-                      ITF registrado: {flow ? `S/ ${money(flow.itf)}` : '—'}
-                    </p>
-                  </article>
-                );
-              })}
-            </div>
-          </div>
-        </section>
-
-        <section className="mb-5" style={{ display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: '12px' }}>
-          {[
-            ['Volumen real', summary.volumen_total_pen, 'text-white'],
-            ['Ganancia neta', orderAccounting?.realizedProfit, orderAccounting?.realizedProfit < 0 ? 'text-rose-300' : 'text-green-300'],
-            ['ITF acumulado', summary.itf_acumulado, 'text-rose-300'],
-          ].map(([label, amount, color]) => (
-            <article key={label} className="min-w-0 rounded-xl border border-slate-800 bg-slate-900 px-3 py-3">
-              <p className="truncate text-[10px] uppercase tracking-wide text-slate-500 sm:text-xs">{label}</p>
-              <p className={`mt-1 truncate font-mono text-sm font-bold sm:text-lg ${color}`}>{amount == null ? '—' : `S/ ${money(amount)}`}</p>
-              {label === 'Ganancia neta' && (
-                <>
-                  <p className="mt-1 text-[10px] text-slate-400">Solo órdenes cerradas (no incluye inventario)</p>
-                  <p className="text-[10px] text-slate-500">
-                    {orderAccounting && orderAccounting.realizedProfit === null
-                      ? 'No disponible: faltan compras para calcular el costo.'
-                      : 'Costo promedio al vender; Maker estimada 0.25% por lado.'}
-                  </p>
-                </>
-              )}
-            </article>
-          ))}
-          <article className="min-w-0 rounded-xl border border-slate-800 bg-slate-900 px-3 py-3">
-            <p className="truncate text-[10px] uppercase tracking-wide text-slate-500 sm:text-xs">Inventario USDT</p>
-            <p className="mt-1 truncate font-mono text-sm font-bold text-cyan-300 sm:text-lg">
-              {Number(summary.inventario_usdt_actual || 0).toFixed(2)} USDT
-            </p>
-            <p className="truncate text-[10px] text-slate-400 sm:text-xs">
-              Costo promedio: S/ {price(summary.costo_promedio_inventario)} / USDT
-            </p>
-            <p className="mt-1 text-[10px] text-slate-500 sm:text-xs">
-              Comprados: {Number(summary.usdt_comprados || 0).toFixed(2)} USDT
-            </p>
-            <p className="text-[10px] text-slate-500 sm:text-xs">
-              Vendidos: {Number(summary.usdt_vendidos || 0).toFixed(2)} USDT
-            </p>
-          </article>
-        </section>
-
-        <section className="overflow-hidden rounded-xl border border-slate-800 bg-slate-900">
-          <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
-            <h2 className="text-sm font-bold">Últimas órdenes sincronizadas</h2>
-            <span className="text-xs text-slate-500">{summary.ultimas_ordenes.length} órdenes</span>
-          </div>
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="bg-slate-800/70 text-slate-400">
-                <tr>
-                  <th className="px-3 py-2">Orden</th>
-                  <th className="px-3 py-2">Fecha</th>
-                  <th className="px-3 py-2">Tipo</th>
-                  <th className="px-3 py-2">Monto (PEN)</th>
-                  <th className="px-3 py-2">USDT</th>
-                  <th className="px-3 py-2">Estado</th>
-                  <th className="px-3 py-2">Canal real</th>
-                </tr>
-              </thead>
-              <tbody>
-                {summary.ultimas_ordenes.map(order => (
-                  <tr key={order.id} className="border-t border-slate-800">
-                    <td className="max-w-32 truncate px-3 py-2 font-mono">{order.id}</td>
-                    <td className="whitespace-nowrap px-3 py-2">{order.fecha ? new Date(order.fecha).toLocaleString('es-PE') : '—'}</td>
-                    <td className="px-3 py-2">{order.tipo}</td>
-                    <td className="whitespace-nowrap px-3 py-2">S/ {money(order.monto_fiat)}</td>
-                    <td className="px-3 py-2">{Number(order.monto_crypto || 0).toLocaleString('es-PE')}</td>
-                    <td className="px-3 py-2">{order.estado}</td>
-                    <td className="px-3 py-2">
-                      <select
-                        aria-label={`Canal real de la orden ${order.id}`}
-                        value={BANKS.includes(orderChannels[order.id]) ? orderChannels[order.id] : 'Auto'}
-                        onChange={event => setOrderChannel(order.id, event.target.value)}
-                        disabled={!localSettingsReady}
-                        className="rounded border border-slate-700 bg-slate-950 px-1.5 py-1 text-xs text-slate-200 disabled:opacity-50"
-                      >
-                        <option value="Auto">Auto{automaticOrderBank(order.metodo_pago) ? ` (${automaticOrderBank(order.metodo_pago)})` : ''}</option>
-                        {BANKS.map(bank => <option key={bank} value={bank}>{bank}</option>)}
-                      </select>
-                    </td>
-                  </tr>
-                ))}
-                {summary.ultimas_ordenes.length === 0 && (
-                  <tr><td colSpan="7" className="px-3 py-6 text-center text-slate-500">Sin órdenes sincronizadas.</td></tr>
-                )}
-              </tbody>
-            </table>
-          </div>
-        </section>
       </div>
       <aside className="flex h-[420px] min-w-0 flex-col overflow-hidden rounded-xl border border-cyan-900/70 bg-slate-900 shadow-xl lg:sticky lg:top-4 lg:h-[calc(100vh-2rem)] lg:max-h-[850px]">
         <div className="border-b border-slate-800 px-4 py-3">
