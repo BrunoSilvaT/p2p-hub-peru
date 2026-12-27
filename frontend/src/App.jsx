@@ -2027,10 +2027,10 @@ const DashboardP2P = () => {
             </button>
           </div>
           <p className="mb-2 text-xs text-slate-400">
-            Flujo automático: entradas (ventas) menos salidas (compras). Puedes agregar un saldo inicial si lo deseas.
+            Entradas (ventas) y salidas (compras) de las órdenes sincronizadas. Agrega un saldo inicial para mostrar el saldo.
           </p>
           <p className="mb-2 text-[10px] text-slate-500">
-            Reasignaciones guardadas solo en este navegador. El ITF se muestra por separado y no se descuenta del flujo.
+            Reasignaciones guardadas solo en este navegador. El ITF se muestra por separado y no se descuenta del saldo.
           </p>
           {(orderHistoryError || localSettingsError || orderAccountingError) && (
             <p className="mb-2 text-xs text-red-300" role="alert">
@@ -2059,17 +2059,19 @@ const DashboardP2P = () => {
                         {bank}
                       </a>
                     </h3>
-                    <p className="mt-1 text-[10px] font-semibold text-slate-400">
-                      {hasInitial ? 'Saldo' : 'Flujo neto'}
-                    </p>
-                    <p className="truncate font-mono text-lg font-bold sm:text-xl">
-                      {amount === null ? '—' : `S/ ${money(amount)}`}
-                    </p>
+                    {hasInitial && (
+                      <>
+                        <p className="mt-1 text-[10px] font-semibold text-slate-400">Saldo</p>
+                        <p className="truncate font-mono text-lg font-bold sm:text-xl">
+                          {amount === null ? '—' : `S/ ${money(amount)}`}
+                        </p>
+                      </>
+                    )}
                     <p className="mt-1 text-[10px] text-slate-400">
                       Entradas: {flow ? `S/ ${money(flow.entries)}` : '—'} | Salidas: {flow ? `S/ ${money(flow.exits)}` : '—'}
                     </p>
                     <p className="mt-2 text-[10px] text-slate-500">
-                      ITF registrado: {flow ? `S/ ${money(flow.itf)}` : '—'}
+                      ITF: {flow ? `S/ ${money(flow.itf)}` : '—'}
                     </p>
                     <div className="mt-2">
                       <label htmlFor={`initial-balance-${bank}`} className="mb-1 block text-[10px] text-slate-500">
