@@ -21,6 +21,7 @@ const EMPTY_SUMMARY = {
 const PROTECTED_AD_STORAGE_KEY = 'p2p-hub-protected-ad';
 const RADAR_FILTERS_STORAGE_KEY = 'p2p-hub-radar-filters';
 const ORDER_CHANNELS_STORAGE_KEY = 'p2p-hub-order-channels';
+const ORDER_SOUND_STORAGE_KEY = 'p2p-hub-order-sound';
 const DEFAULT_RADAR_FILTERS = { min_yape: 100, min_bancos: 1000 };
 const PROTECTED_ASSETS = ['USDT', 'USDC'];
 const PROTECTED_TYPES = ['COMPRA', 'VENTA'];
@@ -170,6 +171,24 @@ function automaticOrderBank(method) {
   if (normalized.includes('bbva')) return 'BBVA';
   if (normalized.includes('yape')) return 'Yape';
   return null;
+}
+
+function getNewPendingOrderIds(orders, notifiedIds) {
+  const activeStatuses = new Set([
+    'PENDING', 'TRADING', 'BUYER_PAYED', 'BUYER_PAID', 'IN_APPEAL',
+    'WAIT_PAY', 'PENDING_PAYMENT',
+  ]);
+  const newIds = [];
+  orders.forEach(order => {
+    const type = String(order.tipo || '').trim().toUpperCase();
+    const status = String(order.estado || '').trim().toUpperCase();
+    const id = String(order.id || '').trim();
+    if (!id || !['BUY', 'SELL'].includes(type) || !activeStatuses.has(status)
+      || notifiedIds.has(id)) return;
+    notifiedIds.add(id);
+    newIds.push(id);
+  });
+  return newIds;
 }
 
 function calculateOrderAccounting(orders, channels) {
@@ -446,9 +465,13 @@ const DashboardP2P = () => {
   const [aiAnalysisLoading, setAiAnalysisLoading] = useState(false);
   const [advisorMessages, setAdvisorMessages] = useState([]);
   const [advisorFeedback, setAdvisorFeedback] = useState('');
+  const [orderSoundEnabled, setOrderSoundEnabled] = useState(true);
+  const [orderSoundMessage, setOrderSoundMessage] = useState('');
   const advisorLastAdviceRef = useRef({});
   const advisorOrdersRef = useRef(null);
   const advisorScrollRef = useRef(null);
+  const notifiedPendingOrderIdsRef = useRef(new Set());
+  const orderAlertsInitializedRef = useRef(false);
   const audioContextRef = useRef(null);
   const soundEnabledRef = useRef(false);
   const previousSignalRef = useRef(false);
@@ -466,6 +489,54 @@ const DashboardP2P = () => {
   const aiAnalysisInFlightRef = useRef(false);
   const analyzeP2PWithAIRef = useRef(null);
   const autoAnalysisKeyRef = useRef('');
+
+  const playOrderAlertSound = async (unlock = false) => {
+    const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+    if (!AudioContextClass) {
+      setOrderSoundMessage('Este navegador no admite audio para órdenes.');
+      return;
+    }
+
+    try {
+      let context = audioContextRef.current;
+      if (!unlock && (!context || context.state !== 'running')) {
+        setOrderSoundMessage('Pulsa «Probar sonido» para habilitar las alertas de órdenes.');
+        return;
+      }
+      if (!context) {
+        context = new AudioContextClass();
+        audioContextRef.current = context;
+      }
+      if (unlock && context.state === 'suspended') await context.resume();
+      if (context.state !== 'running') {
+        setOrderSoundMessage('No se pudo habilitar el audio; prueba de nuevo.');
+        return;
+      }
+
+      const start = context.currentTime;
+      [523.25, 659.25].forEach((frequency, index) => {
+        const toneStart = start + index * 0.18;
+        const oscillator = context.createOscillator();
+        const gain = context.createGain();
+        oscillator.type = 'sine';
+        oscillator.frequency.setValueAtTime(frequency, toneStart);
+        gain.gain.setValueAtTime(0.0001, toneStart);
+        gain.gain.exponentialRampToValueAtTime(0.05, toneStart + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.0001, toneStart + 0.3);
+        oscillator.connect(gain);
+        gain.connect(context.destination);
+        oscillator.onended = () => {
+          oscillator.disconnect();
+          gain.disconnect();
+        };
+        oscillator.start(toneStart);
+        oscillator.stop(toneStart + 0.31);
+      });
+      setOrderSoundMessage('');
+    } catch {
+      setOrderSoundMessage('No se pudo reproducir la alerta de órdenes.');
+    }
+  };
 
   const tocarTimbreAlerta = async () => {
     const AudioContextClass = window.AudioContext;
@@ -602,6 +673,40 @@ const DashboardP2P = () => {
       setOrderHistoryError(error.message);
     }
   };
+
+  useEffect(() => {
+    try {
+      const saved = window.localStorage.getItem(ORDER_SOUND_STORAGE_KEY);
+      if (saved === 'on' || saved === 'off') {
+        setOrderSoundEnabled(saved === 'on');
+      } else if (saved !== null) {
+        setOrderSoundMessage('La preferencia de sonido guardada no es válida; se usará ON.');
+      }
+    } catch {
+      setOrderSoundMessage('No se pudo leer la preferencia de sonido; se usará ON.');
+    }
+  }, []);
+
+  const setOrderSoundPreference = enabled => {
+    try {
+      window.localStorage.setItem(ORDER_SOUND_STORAGE_KEY, enabled ? 'on' : 'off');
+      setOrderSoundEnabled(enabled);
+      setOrderSoundMessage(enabled && audioContextRef.current?.state !== 'running'
+        ? 'Pulsa «Probar sonido» para habilitar las alertas de órdenes.'
+        : '');
+    } catch {
+      setOrderSoundMessage('No se pudo guardar la preferencia de sonido de órdenes.');
+    }
+  };
+
+  useEffect(() => {
+    if (!allOrders) return;
+    const newIds = getNewPendingOrderIds(allOrders, notifiedPendingOrderIdsRef.current);
+    if (orderAlertsInitializedRef.current && newIds.length > 0 && orderSoundEnabled) {
+      playOrderAlertSound();
+    }
+    orderAlertsInitializedRef.current = true;
+  }, [allOrders, orderSoundEnabled]);
 
   useEffect(() => {
     try {
@@ -2166,9 +2271,31 @@ const DashboardP2P = () => {
               </button>
             </div>
           </div>
+          <div className="mt-2 flex flex-wrap gap-1">
+            <button
+              type="button"
+              onClick={() => setOrderSoundPreference(!orderSoundEnabled)}
+              aria-pressed={orderSoundEnabled}
+              aria-label={`Sonido de órdenes: ${orderSoundEnabled ? 'activado' : 'desactivado'}`}
+              className={`rounded-md border px-2 py-1 text-[10px] font-bold ${orderSoundEnabled ? 'border-green-800 text-green-300 hover:bg-green-950' : 'border-slate-700 text-slate-400 hover:bg-slate-800'}`}
+            >
+              Sonido: {orderSoundEnabled ? 'ON' : 'OFF'}
+            </button>
+            <button
+              type="button"
+              onClick={() => playOrderAlertSound(true)}
+              className="rounded-md border border-slate-700 px-2 py-1 text-[10px] font-bold text-slate-300 hover:bg-slate-800"
+            >
+              Probar sonido
+            </button>
+          </div>
           <p className="mt-1 text-[10px] text-slate-400">
             Cálculos locales con tus datos; no utiliza IA ni garantiza operaciones.
           </p>
+          <p className="mt-1 text-[10px] text-slate-500">
+            Alertas de órdenes independientes del timbre del radar. Usa «Probar sonido» para habilitar el audio.
+          </p>
+          {orderSoundMessage && <p className="mt-1 text-[10px] text-amber-300" role="status">{orderSoundMessage}</p>}
           {advisorFeedback && <p className="mt-1 text-[10px] text-slate-400" role="status">{advisorFeedback}</p>}
         </div>
         <div
