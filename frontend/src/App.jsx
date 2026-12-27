@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 
 const API_URL = import.meta.env.VITE_API_URL || "http://127.0.0.1:8000";
 const BANKS = ['BCP', 'Interbank', 'BBVA', 'Yape'];
@@ -263,10 +263,13 @@ const formatHistoryTime = timestamp => new Date(timestamp).toLocaleTimeString('e
   timeZone: 'America/Lima',
   hour: '2-digit',
   minute: '2-digit',
-  hour12: false,
+  hourCycle: 'h23',
 });
 
-const PriceHistoryChart = ({ points }) => {
+const PriceHistoryChart = ({ points, targetSellPrice }) => {
+  const [hoveredIndex, setHoveredIndex] = useState(null);
+  const [tooltipLeft, setTooltipLeft] = useState(0);
+
   if (!points?.length) {
     return (
       <div className="flex min-h-64 items-center justify-center rounded-lg border border-slate-800 bg-slate-950/60 p-4 text-center text-sm text-slate-400">
@@ -281,18 +284,24 @@ const PriceHistoryChart = ({ points }) => {
   const plotWidth = width - padding.left - padding.right;
   const plotHeight = height - padding.top - padding.bottom;
   const prices = points.flatMap(point => [point.best_buy, point.best_sell]);
+  if (targetSellPrice !== null) prices.push(targetSellPrice);
   const lowestPrice = Math.min(...prices);
   const highestPrice = Math.max(...prices);
   const rawRange = highestPrice - lowestPrice || 0.01;
   const minPrice = lowestPrice - rawRange * 0.12;
   const maxPrice = highestPrice + rawRange * 0.12;
-  const xFor = index => padding.left
-    + (points.length === 1 ? plotWidth / 2 : (index / (points.length - 1)) * plotWidth);
+  const firstTime = points[0].timestamp;
+  const lastTime = points[points.length - 1].timestamp;
+  const xFor = index => padding.left + (firstTime === lastTime
+    ? plotWidth / 2
+    : ((points[index].timestamp - firstTime) / (lastTime - firstTime)) * plotWidth);
   const yFor = value => padding.top
     + ((maxPrice - value) / (maxPrice - minPrice)) * plotHeight;
   const makePath = key => points.map((point, index) => (
     `${index === 0 ? 'M' : 'L'} ${xFor(index).toFixed(1)} ${yFor(point[key]).toFixed(1)}`
   )).join(' ');
+  const makeArea = key => `${makePath(key)} L ${xFor(points.length - 1)} ${padding.top + plotHeight}`
+    + ` L ${xFor(0)} ${padding.top + plotHeight} Z`;
   const priceTicks = Array.from({ length: 5 }, (_, index) => (
     maxPrice - (index / 4) * (maxPrice - minPrice)
   ));
@@ -301,6 +310,22 @@ const PriceHistoryChart = ({ points }) => {
     Math.floor((points.length - 1) / 2),
     points.length - 1,
   ])];
+  const hoveredPoint = hoveredIndex === null ? null : points[hoveredIndex];
+  const hoveredRound = hoveredPoint && calculateMakerRound(hoveredPoint.best_buy, hoveredPoint.best_sell);
+  const updateHover = event => {
+    const bounds = event.currentTarget.getBoundingClientRect();
+    const mouseX = Math.max(0, Math.min(bounds.width, event.clientX - bounds.left));
+    const svgX = (mouseX / bounds.width) * width;
+    const nearest = points.reduce((bestIndex, point, index) => (
+      Math.abs(xFor(index) - svgX) < Math.abs(xFor(bestIndex) - svgX) ? index : bestIndex
+    ), 0);
+    const tooltipWidth = Math.min(224, bounds.width - 16);
+    const preferredLeft = mouseX > bounds.width / 2
+      ? mouseX - tooltipWidth - 12
+      : mouseX + 12;
+    setTooltipLeft(Math.max(8, Math.min(preferredLeft, bounds.width - tooltipWidth - 8)));
+    setHoveredIndex(nearest);
+  };
 
   return (
     <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-2 sm:p-4">
@@ -311,13 +336,32 @@ const PriceHistoryChart = ({ points }) => {
         <span className="flex items-center gap-2 text-cyan-300">
           <span className="h-0.5 w-4 bg-cyan-400" /> Venta (BUY)
         </span>
+        {targetSellPrice !== null && (
+          <span className="flex items-center gap-2 text-amber-300">
+            <span className="h-0.5 w-4 bg-amber-400" /> Venta objetivo S/ {price(targetSellPrice)}
+          </span>
+        )}
       </div>
-      <svg
-        viewBox={`0 0 ${width} ${height}`}
-        className="h-auto w-full"
-        role="img"
-        aria-label="Historial de precios de compra y venta USDT/PEN"
-      >
+      <div className="relative">
+        <svg
+          viewBox={`0 0 ${width} ${height}`}
+          className="h-auto w-full touch-pan-y"
+          role="img"
+          aria-label="Historial de precios de compra y venta USDT/PEN"
+          onPointerMove={updateHover}
+          onPointerLeave={() => setHoveredIndex(null)}
+          onClick={updateHover}
+        >
+        <defs>
+          <linearGradient id="history-buy-area" x1="0" x2="0" y1="0" y2="1">
+            <stop offset="0%" stopColor="#4ade80" stopOpacity="0.22" />
+            <stop offset="100%" stopColor="#4ade80" stopOpacity="0.01" />
+          </linearGradient>
+          <linearGradient id="history-sell-area" x1="0" x2="0" y1="0" y2="1">
+            <stop offset="0%" stopColor="#22d3ee" stopOpacity="0.18" />
+            <stop offset="100%" stopColor="#22d3ee" stopOpacity="0.01" />
+          </linearGradient>
+        </defs>
         {priceTicks.map((tick, index) => {
           const y = padding.top + (index / 4) * plotHeight;
           return (
@@ -329,8 +373,20 @@ const PriceHistoryChart = ({ points }) => {
             </g>
           );
         })}
+        <path d={makeArea('best_buy')} fill="url(#history-buy-area)" />
+        <path d={makeArea('best_sell')} fill="url(#history-sell-area)" />
+        {targetSellPrice !== null && (
+          <line x1={padding.left} y1={yFor(targetSellPrice)} x2={width - padding.right} y2={yFor(targetSellPrice)} stroke="#fbbf24" strokeDasharray="6 5" />
+        )}
         <path d={makePath('best_buy')} fill="none" stroke="#4ade80" strokeWidth="2.5" strokeLinejoin="round" strokeLinecap="round" />
         <path d={makePath('best_sell')} fill="none" stroke="#22d3ee" strokeWidth="2.5" strokeLinejoin="round" strokeLinecap="round" />
+        {hoveredPoint && (
+          <g pointerEvents="none">
+            <line x1={xFor(hoveredIndex)} y1={padding.top} x2={xFor(hoveredIndex)} y2={padding.top + plotHeight} stroke="#cbd5e1" strokeDasharray="4 4" />
+            <circle cx={xFor(hoveredIndex)} cy={yFor(hoveredPoint.best_buy)} r="5" fill="#4ade80" stroke="#0f172a" strokeWidth="2" />
+            <circle cx={xFor(hoveredIndex)} cy={yFor(hoveredPoint.best_sell)} r="5" fill="#22d3ee" stroke="#0f172a" strokeWidth="2" />
+          </g>
+        )}
         {points.length > 1 && timeIndexes.map(index => (
           <text
             key={index}
@@ -348,7 +404,22 @@ const PriceHistoryChart = ({ points }) => {
             {formatHistoryTime(points[0].ts)}
           </text>
         )}
-      </svg>
+        </svg>
+        {hoveredPoint && hoveredRound && (
+          <div
+            className="pointer-events-none absolute top-2 z-10 w-56 max-w-[calc(100%-1rem)] rounded-lg border border-slate-600 bg-slate-900/95 p-3 text-xs text-slate-200 shadow-xl"
+            style={{ left: tooltipLeft }}
+            role="tooltip"
+          >
+            <p className="mb-2 font-bold text-white">{formatHistoryTime(hoveredPoint.ts)} · hora Perú</p>
+            <p className="text-green-300">Compra (SELL): S/ {price(hoveredPoint.best_buy)}</p>
+            <p className="mt-1 text-cyan-300">Venta (BUY): S/ {price(hoveredPoint.best_sell)}</p>
+            <p className="mt-2">Spread bruto: {((hoveredPoint.best_sell / hoveredPoint.best_buy - 1) * 100).toFixed(3)}%</p>
+            <p>Spread neto (-0.50% Maker): {hoveredRound.netSpreadPct.toFixed(3)}%</p>
+            <p className="mt-1 font-bold text-white">Vuelta S/ 300: {hoveredRound.netProfit >= 0 ? '+' : '-'}S/ {money(Math.abs(hoveredRound.netProfit))}</p>
+          </div>
+        )}
+      </div>
     </div>
   );
 };
@@ -376,6 +447,182 @@ const calculateMakerRound = (buyPriceValue, sellPriceValue, capital = SMALL_ORDE
     netProfit: (capital / buyPrice) * netPerUsdt,
     netSpreadPct: (netPerUsdt / buyPrice) * 100,
   };
+};
+
+const historyHourFormatter = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'America/Lima',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  hourCycle: 'h23',
+});
+
+const PriceHistoryDetails = ({ rawPoints, targetSellPrice }) => {
+  const { points, hours, changes, bestHour, invalidCount, invalidFormat } = useMemo(() => {
+    const invalidFormat = rawPoints != null && !Array.isArray(rawPoints);
+    const sourcePoints = Array.isArray(rawPoints) ? rawPoints : [];
+    const validPoints = sourcePoints.map(point => {
+      if (!point || typeof point !== 'object') return null;
+      const timestamp = Date.parse(point.ts);
+      const buy = point.best_buy == null ? NaN : Number(point.best_buy);
+      const sell = point.best_sell == null ? NaN : Number(point.best_sell);
+      const round = calculateMakerRound(buy, sell);
+      return round && Number.isFinite(timestamp)
+        ? { ...point, timestamp, best_buy: buy, best_sell: sell, round }
+        : null;
+    }).filter(Boolean).sort((a, b) => a.timestamp - b.timestamp);
+    const groups = new Map();
+    const priceChanges = [];
+    validPoints.forEach((point, index) => {
+      const parts = Object.fromEntries(historyHourFormatter.formatToParts(new Date(point.timestamp))
+        .map(part => [part.type, part.value]));
+      const key = `${parts.year}-${parts.month}-${parts.day}T${parts.hour}`;
+      if (!groups.has(key)) groups.set(key, {
+        key,
+        label: `${parts.day}/${parts.month} ${parts.hour}:00 - ${parts.hour}:59`,
+        minBuy: point.best_buy,
+        maxSell: point.best_sell,
+        sumBuy: 0,
+        sumSell: 0,
+        count: 0,
+        bestSpread: point.round.netSpreadPct,
+      });
+      const group = groups.get(key);
+      group.minBuy = Math.min(group.minBuy, point.best_buy);
+      group.maxSell = Math.max(group.maxSell, point.best_sell);
+      group.sumBuy += point.best_buy;
+      group.sumSell += point.best_sell;
+      group.count += 1;
+      group.bestSpread = Math.max(group.bestSpread, point.round.netSpreadPct);
+      if (index > 0) {
+        const previous = validPoints[index - 1];
+        const buyDiff = point.best_buy - previous.best_buy;
+        const sellDiff = point.best_sell - previous.best_sell;
+        if (buyDiff !== 0 || sellDiff !== 0) {
+          priceChanges.push({ ...point, buyDiff, sellDiff, index });
+        }
+      }
+    });
+    const hourly = [...groups.values()];
+    const best = hourly.reduce((current, hour) => (
+      !current || hour.bestSpread > current.bestSpread ? hour : current
+    ), null);
+    const avgBuy = validPoints.reduce((sum, point) => sum + point.best_buy, 0) / validPoints.length;
+    const avgSell = validPoints.reduce((sum, point) => sum + point.best_sell, 0) / validPoints.length;
+    hourly.forEach(hour => {
+      hour.avgBuy = hour.sumBuy / hour.count;
+      hour.avgSell = hour.sumSell / hour.count;
+      const buyAdvantage = (avgBuy - hour.avgBuy) / avgBuy;
+      const sellAdvantage = (hour.avgSell - avgSell) / avgSell;
+      hour.advice = buyAdvantage > 0 && buyAdvantage >= sellAdvantage
+        ? 'Comprar'
+        : sellAdvantage > 0 ? 'Vender' : 'Esperar';
+    });
+    return {
+      points: validPoints,
+      hours: hourly,
+      changes: priceChanges.reverse(),
+      bestHour: best,
+      invalidCount: sourcePoints.length - validPoints.length,
+      invalidFormat,
+    };
+  }, [rawPoints]);
+  const adviceClasses = {
+    Comprar: 'bg-green-950 text-green-300',
+    Vender: 'bg-cyan-950 text-cyan-300',
+    Esperar: 'bg-slate-800 text-slate-300',
+  };
+  const difference = value => value === 0 ? (
+    <span className="text-slate-500">—</span>
+  ) : (
+    <span className={value > 0 ? 'text-green-400' : 'text-red-400'}>
+      {value > 0 ? '▲ +' : '▼ -'}{Math.abs(value).toFixed(3)}
+    </span>
+  );
+
+  return (
+    <>
+      {(invalidFormat || invalidCount > 0) && (
+        <p className="rounded-lg border border-amber-800 bg-amber-950/40 p-3 text-xs text-amber-200" role="alert">
+          {invalidFormat
+            ? 'El historial recibido tiene un formato no válido.'
+            : `Se omitieron ${invalidCount} puntos con fecha o precio no válido.`}
+        </p>
+      )}
+      <PriceHistoryChart points={points} targetSellPrice={targetSellPrice} />
+      <section className="rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+        <h3 className="text-sm font-bold text-slate-100">Análisis por hora</h3>
+        <p className="mt-1 text-xs text-slate-400">
+          Hora Perú. Mejor hora = mayor spread neto observado en un mismo punto. La recomendación compara promedios de cada hora con el promedio del rango; es orientativa.
+        </p>
+        {hours.length === 0 ? (
+          <p className="mt-3 text-xs text-slate-500">Sin datos suficientes para analizar este rango.</p>
+        ) : (
+          <div className="mt-3 overflow-x-auto">
+            <table className="w-full whitespace-nowrap text-left text-xs">
+              <thead className="text-slate-400">
+                <tr>
+                  <th className="p-2">Hora</th>
+                  <th className="p-2">Mín. Compra</th>
+                  <th className="p-2">Máx. Venta</th>
+                  <th className="p-2">Prom. Compra / Venta</th>
+                  <th className="p-2">Mejor Spread Neto</th>
+                  <th className="p-2">Recomendación</th>
+                </tr>
+              </thead>
+              <tbody>
+                {hours.map(hour => (
+                  <tr key={hour.key} className={`border-t border-slate-800 ${hour.key === bestHour?.key ? 'bg-violet-950/40' : ''}`}>
+                    <td className="p-2 font-semibold text-slate-200">
+                      {hour.label}{hour.key === bestHour?.key && <span className="ml-2 text-violet-300">Mejor hora</span>}
+                    </td>
+                    <td className="p-2 text-green-300">S/ {price(hour.minBuy)}</td>
+                    <td className="p-2 text-cyan-300">S/ {price(hour.maxSell)}</td>
+                    <td className="p-2 text-slate-300">S/ {price(hour.avgBuy)} / {price(hour.avgSell)}</td>
+                    <td className="p-2 text-slate-200">{hour.bestSpread.toFixed(3)}%</td>
+                    <td className="p-2">
+                      <span className={`rounded-full px-2 py-1 font-semibold ${adviceClasses[hour.advice]}`}>{hour.advice}</span>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+      <section className="rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+        <h3 className="text-sm font-bold text-slate-100">Historial de cambios</h3>
+        <p className="mt-1 text-xs text-slate-400">Variaciones respecto al punto anterior · hora Perú · más recientes primero.</p>
+        {changes.length === 0 ? (
+          <p className="mt-3 text-xs text-slate-500">No hay cambios de precio en este rango.</p>
+        ) : (
+          <div className="mt-3 max-h-64 overflow-auto">
+            <table className="w-full whitespace-nowrap text-left text-xs">
+              <thead className="sticky top-0 bg-slate-950 text-slate-400">
+                <tr>
+                  <th className="p-2">Hora</th>
+                  <th className="p-2">Compra (SELL)</th>
+                  <th className="p-2">Venta (BUY)</th>
+                  <th className="p-2">Spread neto (-0.50%)</th>
+                </tr>
+              </thead>
+              <tbody>
+                {changes.map(point => (
+                  <tr key={`${point.timestamp}-${point.index}`} className="border-t border-slate-800">
+                    <td className="p-2 text-slate-300">{new Date(point.timestamp).toLocaleDateString('es-PE', { timeZone: 'America/Lima', day: '2-digit', month: '2-digit' })} {formatHistoryTime(point.ts)}</td>
+                    <td className="p-2 text-slate-200">S/ {price(point.best_buy)} <span className="ml-1">{difference(point.buyDiff)}</span></td>
+                    <td className="p-2 text-slate-200">S/ {price(point.best_sell)} <span className="ml-1">{difference(point.sellDiff)}</span></td>
+                    <td className="p-2 text-slate-200">{point.round.netSpreadPct.toFixed(3)}%</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+    </>
+  );
 };
 
 const evaluateSmallOrderTop10 = (scan, minimumProfit) => {
@@ -2195,7 +2442,7 @@ const DashboardP2P = () => {
                 ))}
               </div>
 
-              <PriceHistoryChart points={priceHistory?.puntos || []} />
+              <PriceHistoryDetails rawPoints={priceHistory?.puntos} targetSellPrice={effectiveTargetSellPrice} />
               <p className="text-[10px] text-slate-500">
                 Promedio compra: {historySummary?.avg_buy == null ? '—' : `S/ ${price(historySummary.avg_buy)}`}
                 {' · '}
