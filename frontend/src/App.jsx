@@ -177,6 +177,7 @@ function calculateOrderAccounting(orders, channels) {
     entries: 0,
     exits: 0,
     itf: 0,
+    usdtNet: 0,
   }]));
   const completed = orders.filter(order => (
     ['4', 'COMPLETED', 'SUCCESS', 'FINISHED'].includes(String(order.estado).toUpperCase())
@@ -202,6 +203,7 @@ function calculateOrderAccounting(orders, channels) {
     }
     flows[bank][order.type === 'SELL' ? 'entries' : 'exits'] += order.amount;
     flows[bank].itf += order.itf;
+    flows[bank].usdtNet += order.type === 'BUY' ? order.quantity : -order.quantity;
   });
   completed.sort((a, b) => a.timestamp - b.timestamp || String(a.id).localeCompare(String(b.id)));
   let quantityHeld = 0;
@@ -1977,6 +1979,9 @@ const DashboardP2P = () => {
           <p className="mb-2 text-xs text-slate-400">
             Movimientos automáticos de órdenes completadas. Reasigna el canal real en la tabla si pagaste por otro banco; los cambios se guardan en este navegador.
           </p>
+          <p className="mb-2 text-[10px] text-slate-500">
+            Las ventas cobradas son acumuladas, no el saldo bancario. El neto USDT por canal no descuenta posibles comisiones en USDT y puede diferir del inventario real en Binance, especialmente si compras y vendes por canales distintos.
+          </p>
           {(orderHistoryError || localSettingsError || orderAccountingError) && (
             <p className="mb-2 text-xs text-red-300" role="alert">
               {orderHistoryError || localSettingsError || orderAccountingError}
@@ -1991,6 +1996,8 @@ const DashboardP2P = () => {
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: '12px', minWidth: '680px' }}>
               {BANKS.map(bank => {
                 const flow = orderAccounting?.flows[bank];
+                const netUsdt = flow && Math.abs(flow.usdtNet) < 1e-8 ? 0 : flow?.usdtNet;
+                const estimatedPen = netUsdt > 0 && hasInventoryCost ? netUsdt * inventoryCost : null;
                 return (
                   <article
                     key={bank}
@@ -2002,6 +2009,33 @@ const DashboardP2P = () => {
                         {bank}
                       </a>
                     </h3>
+                    <div className="mt-2 grid grid-cols-2 gap-1.5">
+                      <div className="min-w-0 rounded-lg bg-green-950/30 p-2">
+                        <p className="text-[10px] font-bold text-green-300">En {bank}</p>
+                        <p className="mt-1 break-words font-mono text-xs font-bold text-slate-100">
+                          {flow ? `S/ ${money(flow.entries)}` : '—'}
+                        </p>
+                        <p className="mt-1 text-[9px] text-slate-400">Ventas cobradas acumuladas</p>
+                      </div>
+                      <div className="min-w-0 rounded-lg bg-cyan-950/30 p-2">
+                        <p className="text-[10px] font-bold text-cyan-300">En Binance</p>
+                        <p className="mt-1 break-words font-mono text-xs font-bold text-slate-100">
+                          {netUsdt == null ? '—' : `${netUsdt.toLocaleString('es-PE', {
+                            minimumFractionDigits: 2,
+                            maximumFractionDigits: 8,
+                          })} USDT`}
+                        </p>
+                        <p className="mt-1 text-[9px] text-slate-400">
+                          {netUsdt < 0 ? 'Neto vendido por canal' : 'Neto por canal'}
+                        </p>
+                        {estimatedPen !== null && (
+                          <p className="text-[9px] text-slate-400">~S/ {money(estimatedPen)} · costo promedio</p>
+                        )}
+                        {netUsdt > 0 && estimatedPen === null && (
+                          <p className="text-[9px] text-slate-400">Costo promedio no disponible</p>
+                        )}
+                      </div>
+                    </div>
                     <p className="mt-1 text-[10px] text-slate-400">
                       Entradas: {flow ? `S/ ${money(flow.entries)}` : '—'}
                     </p>
