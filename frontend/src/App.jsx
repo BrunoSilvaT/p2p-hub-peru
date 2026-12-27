@@ -26,6 +26,8 @@ const EMPTY_SUMMARY = {
 };
 const PROTECTED_AD_STORAGE_KEY = 'p2p-hub-protected-ad';
 const RADAR_FILTERS_STORAGE_KEY = 'p2p-hub-radar-filters';
+const ORDER_CHANNELS_STORAGE_KEY = 'p2p-hub-order-channels';
+const INITIAL_BALANCES_STORAGE_KEY = 'p2p-hub-initial-balances-set';
 const DEFAULT_RADAR_FILTERS = { min_yape: 100, min_bancos: 1000 };
 const PROTECTED_ASSETS = ['USDT', 'USDC'];
 const PROTECTED_TYPES = ['COMPRA', 'VENTA'];
@@ -96,6 +98,143 @@ async function requestJson(url, options) {
   }
   if (!response.ok) throw new Error(result.detail || 'No se pudo completar la solicitud.');
   return result;
+}
+
+function readLocalObject(key) {
+  const saved = window.localStorage.getItem(key);
+  if (!saved) return {};
+  const result = JSON.parse(saved);
+  if (!result || typeof result !== 'object' || Array.isArray(result)) {
+    throw new Error('El formato guardado no es válido.');
+  }
+  return result;
+}
+
+function parseOrderHistoryCsv(csv) {
+  const rows = [];
+  let row = [];
+  let field = '';
+  let quoted = false;
+  for (let index = 0; index < csv.length; index += 1) {
+    const character = csv[index];
+    if (quoted) {
+      if (character === '"' && csv[index + 1] === '"') {
+        field += '"';
+        index += 1;
+      } else if (character === '"') {
+        quoted = false;
+      } else {
+        field += character;
+      }
+    } else if (character === '"' && field === '') {
+      quoted = true;
+    } else if (character === ',') {
+      row.push(field);
+      field = '';
+    } else if (character === '\n' || character === '\r') {
+      row.push(field);
+      if (row.some(value => value !== '')) rows.push(row);
+      row = [];
+      field = '';
+      if (character === '\r' && csv[index + 1] === '\n') index += 1;
+    } else {
+      field += character;
+    }
+  }
+  if (quoted) throw new Error('El historial CSV contiene una celda sin cerrar.');
+  if (field !== '' || row.length) {
+    row.push(field);
+    rows.push(row);
+  }
+  const headers = ['ID', 'Fecha', 'Tipo', 'Monto Fiat', 'Monto Crypto', 'Precio', 'ITF', 'Metodos Pago', 'Estado'];
+  if (!rows.length || rows[0].length !== headers.length
+    || headers.some((header, index) => rows[0][index] !== header)
+    || rows.slice(1).some(values => values.length !== headers.length)) {
+    throw new Error('El historial CSV tiene un formato inesperado.');
+  }
+  return rows.slice(1).map(values => ({
+    id: values[0],
+    fecha: values[1],
+    tipo: values[2],
+    monto_fiat: values[3],
+    monto_crypto: values[4],
+    itf: values[6],
+    metodo_pago: values[7],
+    estado: values[8],
+  }));
+}
+
+async function requestOrderHistory() {
+  const response = await fetch(`${API_URL}/reporte/exportar-csv`);
+  if (!response.ok) throw new Error('No se pudo consultar el historial completo de órdenes.');
+  return parseOrderHistoryCsv(await response.text());
+}
+
+function automaticOrderBank(method) {
+  const normalized = String(method || '').normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  if (['bcp', 'bancodecredito', 'creditbankofperu'].some(alias => normalized.includes(alias))) return 'BCP';
+  if (normalized.includes('interbank')) return 'Interbank';
+  if (normalized.includes('bbva')) return 'BBVA';
+  if (normalized.includes('yape')) return 'Yape';
+  return null;
+}
+
+function calculateOrderAccounting(orders, channels, liquidity) {
+  const flows = Object.fromEntries(BANKS.map(bank => [bank, {
+    entries: 0,
+    exits: 0,
+    itf: 0,
+    initial: Number(liquidity.find(item => item.banco === bank)?.saldo_inicial || 0),
+  }]));
+  const completed = orders.filter(order => (
+    ['4', 'COMPLETED', 'SUCCESS', 'FINISHED'].includes(String(order.estado).toUpperCase())
+    && ['BUY', 'SELL'].includes(String(order.tipo).toUpperCase())
+  )).map(order => {
+    const amount = Number(order.monto_fiat);
+    const quantity = Number(order.monto_crypto);
+    const itf = Number(order.itf);
+    const timestamp = Date.parse(order.fecha);
+    if (!order.id || order.monto_fiat === '' || order.monto_crypto === '' || order.itf === ''
+      || !Number.isFinite(amount) || amount < 0 || !Number.isFinite(quantity) || quantity <= 0
+      || !Number.isFinite(itf) || itf < 0 || !Number.isFinite(timestamp)) {
+      throw new Error('Una orden cerrada tiene datos insuficientes para calcular el flujo y la ganancia.');
+    }
+    return { ...order, amount, quantity, itf, timestamp, type: order.tipo.toUpperCase() };
+  });
+  let unassignedOrders = 0;
+  completed.forEach(order => {
+    const bank = BANKS.includes(channels[order.id]) ? channels[order.id] : automaticOrderBank(order.metodo_pago);
+    if (!bank) {
+      unassignedOrders += 1;
+      return;
+    }
+    flows[bank][order.type === 'SELL' ? 'entries' : 'exits'] += order.amount;
+    flows[bank].itf += order.itf;
+  });
+  completed.sort((a, b) => a.timestamp - b.timestamp || String(a.id).localeCompare(String(b.id)));
+  let quantityHeld = 0;
+  let costHeld = 0;
+  let realizedProfit = 0;
+  let missingPurchaseCost = false;
+  completed.forEach(order => {
+    if (order.type === 'BUY') {
+      quantityHeld += order.quantity;
+      costHeld += order.amount;
+    } else if (order.quantity > quantityHeld + 1e-8 || quantityHeld <= 0) {
+      missingPurchaseCost = true;
+    } else {
+      const cost = (costHeld / quantityHeld) * order.quantity;
+      realizedProfit += order.amount * (1 - SMALL_ORDER_MAKER_FEE_RATE)
+        - cost * (1 + SMALL_ORDER_MAKER_FEE_RATE);
+      quantityHeld -= order.quantity;
+      costHeld -= cost;
+      if (quantityHeld < 1e-8) {
+        quantityHeld = 0;
+        costHeld = 0;
+      }
+    }
+  });
+  return { flows, realizedProfit: missingPurchaseCost ? null : realizedProfit, unassignedOrders };
 }
 
 const money = value => Number(value || 0).toLocaleString('es-PE', {
@@ -271,6 +410,12 @@ const DashboardP2P = () => {
   const [summary, setSummary] = useState(EMPTY_SUMMARY);
   const [summaryLoaded, setSummaryLoaded] = useState(false);
   const [liquidity, setLiquidity] = useState(EMPTY_LIQUIDITY);
+  const [allOrders, setAllOrders] = useState(null);
+  const [orderHistoryError, setOrderHistoryError] = useState('');
+  const [orderChannels, setOrderChannels] = useState({});
+  const [initialBalancesSet, setInitialBalancesSet] = useState({});
+  const [localSettingsReady, setLocalSettingsReady] = useState(false);
+  const [localSettingsError, setLocalSettingsError] = useState('');
   const [pageError, setPageError] = useState('');
   const [syncing, setSyncing] = useState(false);
   const [syncMessage, setSyncMessage] = useState('');
@@ -467,7 +612,25 @@ const DashboardP2P = () => {
       nextLiquidity.map(item => [item.banco, Number(item.saldo_inicial || 0).toFixed(2)]),
     ));
     setPageError('');
+    try {
+      const history = await requestOrderHistory();
+      setAllOrders(history);
+      setOrderHistoryError('');
+    } catch (error) {
+      setAllOrders(null);
+      setOrderHistoryError(error.message);
+    }
   };
+
+  useEffect(() => {
+    try {
+      setOrderChannels(readLocalObject(ORDER_CHANNELS_STORAGE_KEY));
+      setInitialBalancesSet(readLocalObject(INITIAL_BALANCES_STORAGE_KEY));
+      setLocalSettingsReady(true);
+    } catch (error) {
+      setLocalSettingsError(`No se pudieron leer las preferencias locales: ${error.message}`);
+    }
+  }, []);
 
   const updateRadarFilter = (key, value) => {
     const fallback = DEFAULT_RADAR_FILTERS[key];
@@ -712,10 +875,32 @@ const DashboardP2P = () => {
         ...current,
         [bank]: Number(updated.saldo_inicial).toFixed(2),
       }));
+      if (localSettingsReady) {
+        try {
+          const next = { ...initialBalancesSet, [bank]: true };
+          window.localStorage.setItem(INITIAL_BALANCES_STORAGE_KEY, JSON.stringify(next));
+          setInitialBalancesSet(next);
+        } catch (error) {
+          setPageError(`El saldo se guardó, pero no se pudo registrar la preferencia local: ${error.message}`);
+        }
+      }
     } catch (error) {
       setPageError(error.message);
     } finally {
       setSavingBalance(false);
+    }
+  };
+
+  const setOrderChannel = (orderId, bank) => {
+    const next = { ...orderChannels };
+    if (bank === 'Auto') delete next[orderId];
+    else next[orderId] = bank;
+    try {
+      window.localStorage.setItem(ORDER_CHANNELS_STORAGE_KEY, JSON.stringify(next));
+      setOrderChannels(next);
+      setPageError('');
+    } catch (error) {
+      setPageError(`No se pudo guardar la reasignación local: ${error.message}`);
     }
   };
 
@@ -954,6 +1139,15 @@ const DashboardP2P = () => {
     ESPERAR: 'border-amber-800 bg-amber-950/40 text-amber-200',
   }[historyAdvice.tipo] || 'border-amber-800 bg-amber-950/40 text-amber-200';
   const historySummary = priceHistory?.resumen;
+  let orderAccounting = null;
+  let orderAccountingError = '';
+  if (allOrders && localSettingsReady) {
+    try {
+      orderAccounting = calculateOrderAccounting(allOrders, orderChannels, liquidity);
+    } catch (error) {
+      orderAccountingError = error.message;
+    }
+  }
   const inventory = Number(summary.inventario_usdt_actual);
   const inventoryCost = Number(summary.costo_promedio_inventario);
   const hasInventoryCost = Number.isFinite(inventory) && inventory > 0
@@ -1829,7 +2023,7 @@ const DashboardP2P = () => {
 
         <section className="mb-5">
           <div className="mb-2 flex items-center justify-between">
-            <h2 className="text-sm font-bold uppercase tracking-wider text-slate-300">Liquidez por canal</h2>
+            <h2 className="text-sm font-bold uppercase tracking-wider text-slate-300">Flujo por canal (Soles)</h2>
             <button
               onClick={() => refreshDashboardData().catch(error => setPageError(error.message))}
               className="text-xs text-slate-400 hover:text-white"
@@ -1837,11 +2031,30 @@ const DashboardP2P = () => {
               Actualizar
             </button>
           </div>
+          <p className="mb-2 text-xs text-slate-400">
+            Muestra entradas (ventas) menos salidas (compras). Ingresa tu saldo inicial en la caja &apos;0.00&apos; + OK para ver tu saldo real.
+          </p>
+          <p className="mb-2 text-[10px] text-slate-500">
+            Reasignaciones guardadas solo en este navegador; el saldo mostrado también descuenta el ITF registrado.
+          </p>
+          {(orderHistoryError || localSettingsError || orderAccountingError) && (
+            <p className="mb-2 text-xs text-red-300" role="alert">
+              {orderHistoryError || localSettingsError || orderAccountingError}
+            </p>
+          )}
+          {orderAccounting?.unassignedOrders > 0 && (
+            <p className="mb-2 text-xs text-amber-300" role="status">
+              {orderAccounting.unassignedOrders} órdenes cerradas sin canal reconocido no están incluidas en los flujos.
+            </p>
+          )}
           <div style={{ overflowX: 'auto' }}>
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: '12px', minWidth: '680px' }}>
               {BANKS.map(bank => {
                 const balance = liquidity.find(item => item.banco === bank) || EMPTY_LIQUIDITY.find(item => item.banco === bank);
-                const low = Number(balance.saldo_disponible) < 1500;
+                const flow = orderAccounting?.flows[bank];
+                const currentBalance = flow ? flow.initial + flow.entries - flow.exits - flow.itf : null;
+                const hasInitial = Number(balance.saldo_inicial) !== 0 || Boolean(initialBalancesSet[bank]);
+                const low = hasInitial && currentBalance !== null && currentBalance < 1500;
                 return (
                   <article
                     key={bank}
@@ -1853,10 +2066,15 @@ const DashboardP2P = () => {
                         {bank}
                       </a>
                     </h3>
-                    <p className="mt-1 truncate font-mono text-lg font-bold sm:text-xl">S/ {money(balance.saldo_disponible)}</p>
+                    <p className="mt-1 truncate font-mono text-lg font-bold sm:text-xl">
+                      {currentBalance === null ? '—' : `S/ ${money(currentBalance)}`}
+                    </p>
+                    <p className="mt-1 text-[10px] text-slate-400">
+                      Entradas: {flow ? `S/ ${money(flow.entries)}` : '—'} | Salidas: {flow ? `S/ ${money(flow.exits)}` : '—'}
+                    </p>
                     <div className="mt-2 flex items-center justify-between gap-2">
                       <p className="whitespace-nowrap text-[10px] text-slate-400 sm:text-xs">
-                        ITF S/ {money(balance.itf_acumulado)}
+                        ITF {flow ? `S/ ${money(flow.itf)}` : '—'}
                       </p>
                       <div className="flex shrink-0 items-center gap-1">
                         <input
@@ -1881,7 +2099,9 @@ const DashboardP2P = () => {
                         </button>
                       </div>
                     </div>
-                    {low && <p className="mt-1 text-[10px] leading-tight text-amber-300">Rebalancear</p>}
+                    {!hasInitial
+                      ? <p className="mt-1 text-[10px] leading-tight text-slate-500">Sin saldo inicial</p>
+                      : low && <p className="mt-1 text-[10px] leading-tight text-amber-300">Rebalancear</p>}
                   </article>
                 );
               })}
@@ -1892,12 +2112,22 @@ const DashboardP2P = () => {
         <section className="mb-5" style={{ display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: '12px' }}>
           {[
             ['Volumen real', summary.volumen_total_pen, 'text-white'],
-            ['Ganancia neta', summary.ganancia_neta_imponible, 'text-green-300'],
+            ['Ganancia neta', orderAccounting?.realizedProfit, orderAccounting?.realizedProfit < 0 ? 'text-rose-300' : 'text-green-300'],
             ['ITF acumulado', summary.itf_acumulado, 'text-rose-300'],
           ].map(([label, amount, color]) => (
             <article key={label} className="min-w-0 rounded-xl border border-slate-800 bg-slate-900 px-3 py-3">
               <p className="truncate text-[10px] uppercase tracking-wide text-slate-500 sm:text-xs">{label}</p>
-              <p className={`mt-1 truncate font-mono text-sm font-bold sm:text-lg ${color}`}>S/ {money(amount)}</p>
+              <p className={`mt-1 truncate font-mono text-sm font-bold sm:text-lg ${color}`}>{amount == null ? '—' : `S/ ${money(amount)}`}</p>
+              {label === 'Ganancia neta' && (
+                <>
+                  <p className="mt-1 text-[10px] text-slate-400">Solo órdenes cerradas (no incluye inventario)</p>
+                  <p className="text-[10px] text-slate-500">
+                    {orderAccounting && orderAccounting.realizedProfit === null
+                      ? 'No disponible: faltan compras para calcular el costo.'
+                      : 'Costo promedio al vender; Maker estimada 0.25% por lado.'}
+                  </p>
+                </>
+              )}
             </article>
           ))}
           <article className="min-w-0 rounded-xl border border-slate-800 bg-slate-900 px-3 py-3">
@@ -1932,6 +2162,7 @@ const DashboardP2P = () => {
                   <th className="px-3 py-2">Monto (PEN)</th>
                   <th className="px-3 py-2">USDT</th>
                   <th className="px-3 py-2">Estado</th>
+                  <th className="px-3 py-2">Canal real</th>
                 </tr>
               </thead>
               <tbody>
@@ -1943,10 +2174,22 @@ const DashboardP2P = () => {
                     <td className="whitespace-nowrap px-3 py-2">S/ {money(order.monto_fiat)}</td>
                     <td className="px-3 py-2">{Number(order.monto_crypto || 0).toLocaleString('es-PE')}</td>
                     <td className="px-3 py-2">{order.estado}</td>
+                    <td className="px-3 py-2">
+                      <select
+                        aria-label={`Canal real de la orden ${order.id}`}
+                        value={BANKS.includes(orderChannels[order.id]) ? orderChannels[order.id] : 'Auto'}
+                        onChange={event => setOrderChannel(order.id, event.target.value)}
+                        disabled={!localSettingsReady}
+                        className="rounded border border-slate-700 bg-slate-950 px-1.5 py-1 text-xs text-slate-200 disabled:opacity-50"
+                      >
+                        <option value="Auto">Auto{automaticOrderBank(order.metodo_pago) ? ` (${automaticOrderBank(order.metodo_pago)})` : ''}</option>
+                        {BANKS.map(bank => <option key={bank} value={bank}>{bank}</option>)}
+                      </select>
+                    </td>
                   </tr>
                 ))}
                 {summary.ultimas_ordenes.length === 0 && (
-                  <tr><td colSpan="6" className="px-3 py-6 text-center text-slate-500">Sin órdenes sincronizadas.</td></tr>
+                  <tr><td colSpan="7" className="px-3 py-6 text-center text-slate-500">Sin órdenes sincronizadas.</td></tr>
                 )}
               </tbody>
             </table>
