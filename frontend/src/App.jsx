@@ -204,6 +204,12 @@ const PriceHistoryChart = ({ points }) => {
 const SMALL_ORDER_MAKER_FEE_RATE = 0.0025;
 const SMALL_ORDER_ROUND_CAPITAL = 300;
 
+const minimumInventorySellPrice = (cost, quantity, profit) => {
+  const rawPrice = (cost * (1 + SMALL_ORDER_MAKER_FEE_RATE) + profit / quantity)
+    / (1 - SMALL_ORDER_MAKER_FEE_RATE);
+  return Math.ceil(rawPrice * 1000 - 1e-9) / 1000;
+};
+
 const calculateMakerRound = (buyPriceValue, sellPriceValue, capital = SMALL_ORDER_ROUND_CAPITAL) => {
   const buyPrice = Number(buyPriceValue);
   const sellPrice = Number(sellPriceValue);
@@ -263,6 +269,7 @@ const DashboardP2P = () => {
   const [soundEnabled, setSoundEnabled] = useState(false);
   const [audioMessage, setAudioMessage] = useState('');
   const [summary, setSummary] = useState(EMPTY_SUMMARY);
+  const [summaryLoaded, setSummaryLoaded] = useState(false);
   const [liquidity, setLiquidity] = useState(EMPTY_LIQUIDITY);
   const [pageError, setPageError] = useState('');
   const [syncing, setSyncing] = useState(false);
@@ -304,6 +311,11 @@ const DashboardP2P = () => {
   const [aiRecommendation, setAiRecommendation] = useState(null);
   const [aiAnalysisError, setAiAnalysisError] = useState('');
   const [aiAnalysisLoading, setAiAnalysisLoading] = useState(false);
+  const [advisorMessages, setAdvisorMessages] = useState([]);
+  const [advisorFeedback, setAdvisorFeedback] = useState('');
+  const advisorLastAdviceRef = useRef({});
+  const advisorOrdersRef = useRef(null);
+  const advisorScrollRef = useRef(null);
   const audioContextRef = useRef(null);
   const soundEnabledRef = useRef(false);
   const previousSignalRef = useRef(false);
@@ -449,6 +461,7 @@ const DashboardP2P = () => {
       requestJson(`${API_URL}/bancos/liquidez`),
     ]);
     setSummary(nextSummary);
+    setSummaryLoaded(true);
     setLiquidity(nextLiquidity);
     setBalanceDrafts(Object.fromEntries(
       nextLiquidity.map(item => [item.banco, Number(item.saldo_inicial || 0).toFixed(2)]),
@@ -941,6 +954,108 @@ const DashboardP2P = () => {
     ESPERAR: 'border-amber-800 bg-amber-950/40 text-amber-200',
   }[historyAdvice.tipo] || 'border-amber-800 bg-amber-950/40 text-amber-200';
   const historySummary = priceHistory?.resumen;
+  const inventory = Number(summary.inventario_usdt_actual);
+  const inventoryCost = Number(summary.costo_promedio_inventario);
+  const hasInventoryCost = Number.isFinite(inventory) && inventory > 0
+    && Number.isFinite(inventoryCost) && inventoryCost > 0;
+  const inventoryAdvice = !summaryLoaded
+    ? null
+    : hasInventoryCost
+      ? `Tu inventario actual es ${inventory.toFixed(2)} USDT a S/ ${price(inventoryCost)} promedio. Punto de equilibrio estimado con Maker 0.25% por lado: S/ ${price(minimumInventorySellPrice(inventoryCost, inventory, 0))}.`
+      : 'No hay inventario USDT positivo con costo promedio disponible para calcular el punto de equilibrio.';
+  const profitAdvice = summaryLoaded && hasInventoryCost
+    ? `Para la meta de S/ ${money(effectiveMinimumProfitTarget)} en este inventario, vende desde S/ ${price(minimumInventorySellPrice(inventoryCost, inventory, effectiveMinimumProfitTarget))}; para S/ 0.50 desde S/ ${price(minimumInventorySellPrice(inventoryCost, inventory, 0.5))} y para S/ 1.00 desde S/ ${price(minimumInventorySellPrice(inventoryCost, inventory, 1))}. Estimado con Maker 0.25% por lado.`
+    : null;
+  const activeAdDescriptions = smallOrderScanReadyForAI
+    ? PROTECTED_TYPES.flatMap(type => {
+      const book = smallOrderScan.books?.[type === 'COMPRA' ? 'SELL' : 'BUY']?.slice(0, 10) || [];
+      const mine = book.find(ad => ad.is_mine);
+      const activePrice = protectedAds.USDT[type] ?? (mine ? Number(mine.price) : null);
+      if (activePrice === null || !Number.isFinite(activePrice) || activePrice <= 0) return [];
+      if (!book.length) return [`${type}: sin libro disponible`];
+      const position = 1 + book.filter(ad => {
+        const adPrice = Number(ad.price);
+        return !ad.is_mine && Number.isFinite(adPrice)
+          && (type === 'COMPRA' ? adPrice > activePrice : adPrice < activePrice);
+      }).length;
+      const positionLabel = position <= 10 ? `puesto estimado #${position}` : 'fuera del Top 10';
+      if (!hasTargetSmallOrderPair) {
+        return [`${type} S/ ${price(activePrice)}: ${positionLabel}; espera, ningún par del Top 10 alcanza la meta`];
+      }
+      const suggestedPrice = type === 'COMPRA' ? smallOrderBestPair.buyPrice : smallOrderBestPair.sellPrice;
+      const direction = Math.abs(activePrice - suggestedPrice) < 0.0000001
+        ? 'mantener'
+        : activePrice < suggestedPrice ? 'subir' : 'bajar';
+      return [`${type} S/ ${price(activePrice)}: ${positionLabel}; ${direction} hacia S/ ${price(suggestedPrice)}`];
+    })
+    : [];
+  const competitionAdvice = !smallOrderScanReadyForAI
+    ? null
+    : !smallOrderBestPair
+      ? 'No hay dos libros válidos en el Top 10 para comparar precios.'
+      : `${hasTargetSmallOrderPair
+        ? `Par que alcanza la meta: compra #${smallOrderBestPair.buyPosition} a S/ ${price(smallOrderBestPair.buyPrice)} y venta #${smallOrderBestPair.sellPosition} a S/ ${price(smallOrderBestPair.sellPrice)}, neto estimado ${smallOrderNetProfitDescription} por S/ 300.`
+        : `Ningún par del Top 10 alcanza la meta; máximo estimado ${smallOrderNetProfitDescription} por S/ 300 (compra #${smallOrderBestPair.buyPosition}, venta #${smallOrderBestPair.sellPosition}).`}
+      ${activeAdDescriptions.length ? `${activeAdDescriptions.join('. ')}.` : 'No se encontró tu anuncio en el Top 10; activa uno protegido para estimar su posición.'}${effectiveTargetSellPrice === null ? '' : ` Venta objetivo de referencia: S/ ${price(effectiveTargetSellPrice)}; su posición no está garantizada.`}`;
+
+  const appendAdvisorAdvice = () => {
+    const changed = [
+      ['inventory', inventoryAdvice],
+      ['profit', profitAdvice],
+      ['competition', competitionAdvice],
+    ].filter(([key, text]) => {
+      if (!text) {
+        delete advisorLastAdviceRef.current[key];
+        return false;
+      }
+      if (advisorLastAdviceRef.current[key] === text) return false;
+      advisorLastAdviceRef.current[key] = text;
+      return true;
+    }).map(([, text]) => text);
+    if (changed.length) {
+      const timestamp = new Date().toISOString();
+      setAdvisorMessages(current => [
+        ...current,
+        ...changed.map(text => ({ text, timestamp })),
+      ].slice(-20));
+    }
+    return changed.length > 0;
+  };
+
+  useEffect(() => {
+    if (appendAdvisorAdvice()) setAdvisorFeedback('');
+  }, [inventoryAdvice, profitAdvice, competitionAdvice]);
+
+  useEffect(() => {
+    if (!summaryLoaded) return;
+    const previous = advisorOrdersRef.current;
+    const knownOrders = previous || new Map();
+    const messages = [];
+    for (const order of [...summary.ultimas_ordenes].reverse()) {
+      const id = String(order.id);
+      const status = String(order.estado || '').toUpperCase();
+      const oldStatus = knownOrders.get(id);
+      if (status === 'BUYER_PAYED' && oldStatus !== status) {
+        messages.push(`Orden ${id} en estado BUYER_PAYED: confirma en tu app bancaria antes de liberar si eres vendedor.`);
+      } else if (previous && oldStatus === undefined) {
+        messages.push(`Nueva orden sincronizada ${id}: ${order.tipo || 'tipo no disponible'} · estado ${order.estado || 'no disponible'}.`);
+      }
+      knownOrders.set(id, status);
+    }
+    advisorOrdersRef.current = knownOrders;
+    if (messages.length) {
+      const timestamp = new Date().toISOString();
+      setAdvisorMessages(current => [
+        ...current,
+        ...messages.map(text => ({ text, timestamp })),
+      ].slice(-20));
+    }
+  }, [summary, summaryLoaded]);
+
+  useEffect(() => {
+    const container = advisorScrollRef.current;
+    if (container) container.scrollTop = container.scrollHeight;
+  }, [advisorMessages]);
 
   useEffect(() => {
     if (!smallOrderScanReadyForAI || lastAutoAiKeyRef.current === autoAiAnalysisKey
@@ -1062,7 +1177,8 @@ const DashboardP2P = () => {
 
   return (
     <main className="min-h-screen bg-slate-950 px-4 py-5 text-slate-100 sm:px-6">
-      <div className="mx-auto max-w-7xl">
+      <div className="mx-auto grid max-w-[1680px] min-w-0 gap-5 lg:grid-cols-[minmax(0,1fr)_340px] lg:items-start">
+      <div className="mx-auto w-full min-w-0 max-w-7xl">
         <header className="mb-5 flex flex-wrap items-center justify-between gap-3">
           <div>
             <h1 className="text-2xl font-extrabold tracking-tight sm:text-3xl">P2P Hub <span className="text-yellow-400">Perú</span></h1>
@@ -1836,6 +1952,62 @@ const DashboardP2P = () => {
             </table>
           </div>
         </section>
+      </div>
+      <aside className="flex h-[420px] min-w-0 flex-col overflow-hidden rounded-xl border border-cyan-900/70 bg-slate-900 shadow-xl lg:sticky lg:top-4 lg:h-[calc(100vh-2rem)] lg:max-h-[850px]">
+        <div className="border-b border-slate-800 px-4 py-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-sm font-bold text-cyan-200">Consejera P2P en vivo</h2>
+            <div className="flex gap-1">
+              <button
+                type="button"
+                onClick={() => setAdvisorFeedback(appendAdvisorAdvice()
+                  ? 'Consejo actualizado.'
+                  : 'Consejos al día; no hay cambios nuevos.')}
+                className="rounded-md border border-cyan-800 px-2 py-1 text-[10px] font-bold text-cyan-200 hover:bg-cyan-950"
+              >
+                Recalcular consejo
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAdvisorMessages([]);
+                  advisorLastAdviceRef.current = {};
+                  setAdvisorFeedback('Historial limpiado.');
+                }}
+                className="rounded-md border border-slate-700 px-2 py-1 text-[10px] font-bold text-slate-300 hover:bg-slate-800"
+              >
+                Limpiar
+              </button>
+            </div>
+          </div>
+          <p className="mt-1 text-[10px] text-slate-400">
+            Cálculos locales con tus datos; no utiliza IA ni garantiza operaciones.
+          </p>
+          {advisorFeedback && <p className="mt-1 text-[10px] text-slate-400" role="status">{advisorFeedback}</p>}
+        </div>
+        <div
+          ref={advisorScrollRef}
+          className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3"
+          role="log"
+          aria-label="Consejos de P2P"
+          aria-live="polite"
+        >
+          {advisorMessages.length === 0 && (
+            <p className="text-xs text-slate-400">Esperando datos o recálculo del consejo.</p>
+          )}
+          {advisorMessages.map((message, index) => (
+            <div key={`${message.timestamp}-${index}`} className="rounded-xl rounded-tl-sm border border-slate-700 bg-slate-800/80 p-3">
+              <p className="whitespace-pre-line break-words text-xs leading-relaxed text-slate-200">{message.text}</p>
+              <time dateTime={message.timestamp} className="mt-2 block text-right text-[10px] text-slate-500">
+                {new Date(message.timestamp).toLocaleTimeString('es-PE', {
+                  hour: '2-digit',
+                  minute: '2-digit',
+                })}
+              </time>
+            </div>
+          ))}
+        </div>
+      </aside>
       </div>
     </main>
   );
